@@ -2630,6 +2630,65 @@ static void test_moe_grouped_ref_types(arena_t *a, uint32_t gate_type, uint32_t 
     free(gate_w); free(up_w); free(down_w);
 }
 
+/* Per-row MoE kernels at T rows (verify) against T separate one-token
+ * dispatches, with the Q8_0 shared slot: every row must be byte-exact,
+ * since speculative verify replays single-token decode. */
+static void test_moe_rows_vs_t1(arena_t *a, uint32_t gate_type, uint32_t down_type, uint32_t T) {
+    const uint32_t NE = 10u, slots = 8u, E = 2048u, F = 512u;
+    double *shadow;
+    const uint64_t gate = arena_tier(a, gate_type, (uint64_t)NE * F, E, &shadow); free(shadow);
+    const uint64_t up = arena_tier(a, gate_type, (uint64_t)NE * F, E, &shadow); free(shadow);
+    const uint64_t down = arena_tier(a, down_type, (uint64_t)NE * E, F, &shadow); free(shadow);
+    const uint64_t sh_gate = arena_tier(a, 8u, F, E, &shadow); free(shadow);
+    const uint64_t sh_up = arena_tier(a, 8u, F, E, &shadow); free(shadow);
+    const uint64_t sh_down = arena_tier(a, 8u, E, F, &shadow); free(shadow);
+    const uint32_t n_out = slots + 1u;
+    const uint64_t nm = (uint64_t)T * n_out * F, np = (uint64_t)T * n_out * E;
+    float *x = rand_vec((uint64_t)T * E, 1.0f);
+    int32_t *sel = malloc((uint64_t)T * slots * sizeof(*sel));
+    require_ok(sel != NULL, "rows selection allocation");
+    for (uint32_t t = 0; t < T; t++)
+        for (uint32_t s = 0; s < slots; s++) sel[t * slots + s] = (int32_t)((t * 3u + s) % NE);
+    ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
+    ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * slots * sizeof(*sel));
+    ds4_gpu_tensor *ref_mid = upload(NULL, nm), *ref_part = upload(NULL, np);
+    ds4_gpu_tensor *mid = upload(NULL, nm), *part = upload(NULL, np);
+    require_ok(gsel && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * sizeof(*sel)), "rows routing");
+    require_ok(ds4_gpu_begin_commands(), "rows commands");
+    for (uint32_t t = 0; t < T; t++) {
+        const uint64_t xb = E * sizeof(float), sb = slots * sizeof(*sel);
+        const uint64_t mb = n_out * F * sizeof(float), pb = n_out * E * sizeof(float);
+        ds4_gpu_tensor *xt = ds4_gpu_tensor_view(gx, t * xb, xb);
+        ds4_gpu_tensor *st = ds4_gpu_tensor_view(gsel, t * sb, sb);
+        ds4_gpu_tensor *mt = ds4_gpu_tensor_view(ref_mid, t * mb, mb);
+        ds4_gpu_tensor *pt = ds4_gpu_tensor_view(ref_part, t * pb, pb);
+        require_ok(xt && st && mt && pt, "rows per-token views");
+        require_ok(ds4_gpu_qwen4_moe_mid_tensor(mt, xt, st, a->base, a->size, gate, up, gate_type, NE, 1u, slots, E, F,
+                                                sh_gate, sh_up, 8u), "rows: T=1 mid");
+        require_ok(ds4_gpu_qwen4_moe_down_tensor(pt, mt, st, a->base, a->size, down, down_type, NE, 1u, slots, F, E,
+                                                 sh_down, 8u), "rows: T=1 down");
+        ds4_gpu_tensor_free(pt); ds4_gpu_tensor_free(mt); ds4_gpu_tensor_free(st); ds4_gpu_tensor_free(xt);
+    }
+    require_ok(ds4_gpu_qwen4_moe_mid_tensor(mid, gx, gsel, a->base, a->size, gate, up, gate_type, NE, T, slots, E, F,
+                                            sh_gate, sh_up, 8u), "rows: mid");
+    require_ok(ds4_gpu_qwen4_moe_down_tensor(part, ref_mid, gsel, a->base, a->size, down, down_type, NE, T, slots, F, E,
+                                             sh_down, 8u), "rows: down");
+    require_ok(ds4_gpu_end_commands(), "rows commands complete");
+    float *am = download(ref_mid, nm), *bm = download(mid, nm);
+    float *ap = download(ref_part, np), *bp = download(part, np);
+    char name[96];
+    snprintf(name, sizeof(name), "per-row mid type %u T=%u vs T=1", gate_type, T);
+    check_exact_f32(name, bm, am, nm);
+    snprintf(name, sizeof(name), "per-row down types %u/%u T=%u vs T=1", gate_type, down_type, T);
+    check_exact_f32(name, bp, ap, np);
+    printf("  MoE per-row kernels: types %u/%u T=%u byte-exact against one-token dispatches (shared slot)\n",
+           gate_type, down_type, T);
+    free(bp); free(ap); free(bm); free(am); free(sel); free(x);
+    ds4_gpu_tensor_free(part); ds4_gpu_tensor_free(mid);
+    ds4_gpu_tensor_free(ref_part); ds4_gpu_tensor_free(ref_mid);
+    ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
+}
+
 static void test_moe_grouped_all(arena_t *a) {
     test_moe_grouped(a, 12u, 39u, false);
     test_moe_grouped(a, 12u, 12u, false);
@@ -2646,6 +2705,10 @@ static void test_moe_grouped_all(arena_t *a) {
             test_moe_grouped(a, mid_types[m], down_types[d], true);
         }
     }
+    g_rng = saved_rng;
+    const uint32_t row_types[][2] = {{23u, 13u}, {12u, 13u}, {13u, 14u}, {13u, 13u}};
+    for (uint32_t i = 0; i < sizeof(row_types) / sizeof(row_types[0]); i++)
+        for (uint32_t T = 2u; T <= 3u; T++) test_moe_rows_vs_t1(a, row_types[i][0], row_types[i][1], T);
     g_rng = saved_rng;
 }
 #endif

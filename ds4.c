@@ -62901,13 +62901,21 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
 #ifdef DS4_HAS_QWEN4_METAL
     const uint32_t gate_type = l->ffn_gate_exps->type, down_type = l->ffn_down_exps->type;
     const bool same_gate_up = l->ffn_up_exps->type == gate_type;
-    const bool compact_grouped = qwen35 && !g->ssd_streaming && T >= 2u && T <= mm_min && same_gate_up &&
+    /* The per-row 35B expert kernels now beat the grouped ones at every
+     * width up to mm_min (M1 Max, one forward: 8 rows 58.9 -> 48.4 ms,
+     * 64 rows 262 -> 227), and keep each row's T = 1 arithmetic including
+     * the shared slot.  DS4_QWEN4_MOE_GROUP=1 restores the grouped path. */
+    static int group_on = -1;
+    if (group_on < 0) group_on = getenv("DS4_QWEN4_MOE_GROUP") != NULL;
+    const bool compact_grouped = group_on && qwen35 && !g->ssd_streaming && T >= 2u && T <= mm_min && same_gate_up &&
         (gate_type == DS4_TENSOR_Q4_K || gate_type == DS4_TENSOR_Q5_K || gate_type == DS4_TENSOR_IQ4_XS) &&
         (down_type == DS4_TENSOR_Q4_K || down_type == DS4_TENSOR_Q5_K ||
          down_type == DS4_TENSOR_Q6_K || down_type == DS4_TENSOR_MXFP4);
-    /* Grouped routed projections have no shared slot. Use dense shared
-     * projections on both sides of the grouped A/B switch. */
-    const bool shared_dense = (compact_grouped || T > 8u || l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
+    /* Grouped routed projections have no shared slot. */
+    /* From four rows the shared expert is cheaper as dense batch products;
+     * below that its slot in the per-row kernels keeps T = 1 rounding. */
+    const bool shared_dense = (compact_grouped || (qwen35 && T >= 4u) || T > 8u ||
+                               l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #else

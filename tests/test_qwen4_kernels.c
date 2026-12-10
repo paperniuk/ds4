@@ -2436,63 +2436,209 @@ static void test_mv_ext_groups(arena_t *a) {
 }
 
 #ifdef __APPLE__
-/* The grouped decode-batch kernels must reproduce the per-token kernels bit
- * for bit under heavy expert reuse (sixteen rows over eight experts). */
-#ifdef __APPLE__
-/* Grouped expert projections must match per-token dots for every routed
- * pair, including the last partial group of each expert. */
-static void test_moe_grouped(arena_t *a, uint32_t down_type) {
-    const uint32_t NE = 8, slots = 6, E = down_type == 12u ? 2048u : 2560u;
-    const uint32_t F = down_type == 12u ? 512u : 640u, T = down_type == 12u ? 56u : 16u, cap = 64u;
-    double *gate_w, *up_w, *down_w;
-    const uint64_t gate_off = arena_q4_K(a, (uint64_t)NE * F, E, &gate_w, 0.05f);
-    const uint64_t up_off = arena_q4_K(a, (uint64_t)NE * F, E, &up_w, 0.05f);
-    const uint64_t down_off = down_type == 12u ? arena_q4_K(a, (uint64_t)NE * E, F, &down_w, 0.05f) :
-        arena_mxfp4(a, (uint64_t)NE * E, F, &down_w);
-    free(gate_w); free(up_w); free(down_w);
+/* Grouped projections must match the T=1 public dispatches, including
+ * the partial groups at the end of an expert's list. */
+static void test_moe_grouped(arena_t *a, uint32_t gate_type, uint32_t down_type, bool compact) {
+    const uint32_t NE = compact ? 10u : 8u, slots = compact ? 8u : 6u;
+    const uint32_t E = down_type == 39u ? 2560u : 2048u, F = down_type == 39u ? 640u : 512u;
+    const uint32_t counts_to_test[] = {2u, 8u, 16u, 33u};
+    const uint32_t legacy_count = down_type == 12u ? 56u : 16u;
+    double *shadow;
+    const uint64_t gate = arena_tier(a, gate_type, (uint64_t)NE * F, E, &shadow);
+    free(shadow);
+    const uint64_t up = arena_tier(a, gate_type, (uint64_t)NE * F, E, &shadow);
+    free(shadow);
+    const uint64_t down = arena_tier(a, down_type, (uint64_t)NE * E, F, &shadow);
+    free(shadow);
     if (down_type == 12u) {
         /* Give each expert a block with distinct FP16 scale and minimum. */
         const uint16_t minimum = f32_to_f16(0.001f);
         const size_t expert_bytes = (size_t)E * (F / 256u) * 144u;
         for (size_t e = 0; e < NE; e++) {
-            memcpy(a->base + down_off + e * expert_bytes + 2u, &minimum, sizeof(minimum));
+            memcpy(a->base + down + e * expert_bytes + 2u, &minimum, sizeof(minimum));
         }
     }
-    float *x = rand_vec((uint64_t)T * E, 1.0f);
-    int32_t *sel = malloc((uint64_t)T * slots * 4);
-    for (uint32_t t = 0; t < T; t++) {
-        /* Uneven Q4_K routes cover one-, two- and three-pair tails. */
-        const uint32_t route = down_type == 12u ? t + t / 3u : t;
-        for (uint32_t s = 0; s < slots; s++) sel[t * slots + s] = (int32_t)((route * 7u + s * 3u) % NE);
-    }
-    ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
-    ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * slots * 4);
-    ds4_gpu_tensor *glists = ds4_gpu_tensor_alloc((uint64_t)NE * cap * 4), *gcounts = ds4_gpu_tensor_alloc((uint64_t)NE * 4);
-    ds4_gpu_tensor *gmid[2] = { upload(NULL, (uint64_t)T * slots * F), upload(NULL, (uint64_t)T * slots * F) };
-    ds4_gpu_tensor *gpart[2] = { upload(NULL, (uint64_t)T * slots * E), upload(NULL, (uint64_t)T * slots * E) };
-    require_ok(gsel && glists && gcounts && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * 4), "grouped sel");
-    require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid[0], gx, gsel, a->base, a->size, gate_off, up_off, 12u, NE, T, slots, E, F,
-                                            0, 0, UINT32_MAX), "grouped: per-token mid");
-    require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart[0], gmid[0], gsel, a->base, a->size, down_off, down_type, NE, T, slots, F, E,
-                                             0, UINT32_MAX), "grouped: per-token down");
-    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, cap), "grouped: lists");
-    require_ok(ds4_gpu_qwen4_moe_mid_grouped_tensor(gmid[1], gx, gsel, glists, gcounts, cap, a->base, a->size, gate_off,
-                                                    up_off, 12u, NE, T, slots, E, F), "grouped: mid");
-    require_ok(ds4_gpu_qwen4_moe_down_grouped_tensor(gpart[1], gmid[0], gsel, glists, gcounts, cap, a->base, a->size,
-                                                     down_off, down_type, NE, T, slots, F, E), "grouped: down");
-    const uint64_t nm = (uint64_t)T * slots * F, np = (uint64_t)T * slots * E;
-    float *am = download(gmid[0], nm), *bm = download(gmid[1], nm);
-    float *ap = download(gpart[0], np), *bp = download(gpart[1], np);
-    check_exact_f32("grouped Q4_K mid", bm, am, nm);
-    check_exact_f32(down_type == 12u ? "grouped Q4_K down" : "grouped MXFP4 down", bp, ap, np);
-    printf("  MoE grouped kernels: mid and down byte-exact against the per-token kernels under expert reuse\n");
-    free(bp); free(ap); free(bm); free(am);
-    for (int i = 0; i < 2; i++) { ds4_gpu_tensor_free(gpart[i]); ds4_gpu_tensor_free(gmid[i]); }
-    ds4_gpu_tensor_free(gcounts); ds4_gpu_tensor_free(glists); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
-    free(sel); free(x);
-}
-#endif
+    const size_t cases = compact ? sizeof(counts_to_test) / sizeof(counts_to_test[0]) : 1u;
+    for (size_t k = 0; k < cases; k++) {
+        const uint32_t T = compact ? counts_to_test[k] : legacy_count, cap = T;
+        const uint64_t nm = (uint64_t)T * slots * F, np = (uint64_t)T * slots * E;
+        float *x = rand_vec((uint64_t)T * E, 1.0f);
+        int32_t *sel = malloc((uint64_t)T * slots * sizeof(*sel));
+        require_ok(sel != NULL, "grouped selection allocation");
+        for (uint32_t t = 0; t < T; t++) {
+            /* Expert zero is reused by every compact row. Rotate the other
+             * slots to exercise different group lengths and list tails. */
+            const uint32_t route = down_type == 12u ? t + t / 3u : t;
+            for (uint32_t s = 0; s < slots; s++) {
+                sel[t * slots + s] = compact ?
+                    (s == 0u ? 0 : (int32_t)(1u + (3u * t + s - 1u) % (NE - 1u))) :
+                    (int32_t)((route * 7u + s * 3u) % NE);
+            }
+        }
+        ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
+        ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * slots * sizeof(*sel));
+        ds4_gpu_tensor *lists = ds4_gpu_tensor_alloc((uint64_t)NE * cap * sizeof(int32_t));
+        ds4_gpu_tensor *counts = ds4_gpu_tensor_alloc((uint64_t)NE * sizeof(int32_t));
+        ds4_gpu_tensor *groups = compact ? ds4_gpu_tensor_alloc(ds4_gpu_qwen4_moe_groups_bytes(T, slots)) : NULL;
+        ds4_gpu_tensor *ref_mid = upload(NULL, nm), *ref_part = upload(NULL, np);
+        ds4_gpu_tensor *mid = upload(NULL, nm), *part = upload(NULL, np);
+        require_ok(gsel && lists && counts && (!compact || groups) &&
+                   ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * sizeof(*sel)), "grouped routing");
+        require_ok(ds4_gpu_begin_commands(), "grouped commands");
+        for (uint32_t t = 0; t < T; t++) {
+            const uint64_t xb = E * sizeof(float), sb = slots * sizeof(*sel);
+            const uint64_t mb = slots * F * sizeof(float), pb = slots * E * sizeof(float);
+            ds4_gpu_tensor *xt = ds4_gpu_tensor_view(gx, t * xb, xb);
+            ds4_gpu_tensor *st = ds4_gpu_tensor_view(gsel, t * sb, sb);
+            ds4_gpu_tensor *mt = ds4_gpu_tensor_view(ref_mid, t * mb, mb);
+            ds4_gpu_tensor *pt = ds4_gpu_tensor_view(ref_part, t * pb, pb);
+            require_ok(xt && st && mt && pt, "grouped per-token views");
+            require_ok(ds4_gpu_qwen4_moe_mid_tensor(mt, xt, st, a->base, a->size, gate, up,
+                                                    gate_type, NE, 1u, slots, E, F, 0, 0, UINT32_MAX),
+                       "grouped: T=1 mid reference");
+            require_ok(ds4_gpu_qwen4_moe_down_tensor(pt, mt, st, a->base, a->size, down,
+                                                     down_type, NE, 1u, slots, F, E, 0, UINT32_MAX),
+                       "grouped: T=1 down reference");
+            ds4_gpu_tensor_free(pt); ds4_gpu_tensor_free(mt); ds4_gpu_tensor_free(st); ds4_gpu_tensor_free(xt);
+        }
+        require_ok(compact ?
+                   ds4_gpu_qwen4_moe_build_grouped_lists_tensor(lists, counts, groups, gsel, T, slots, NE, cap, F, E) :
+                   ds4_gpu_qwen4_moe_build_lists_tensor(lists, counts, gsel, T, slots, NE, cap), "grouped: lists");
+        require_ok(ds4_gpu_qwen4_moe_mid_grouped_tensor(mid, gx, gsel, lists, counts, groups, cap, a->base, a->size,
+                                                        gate, up, gate_type, NE, T, slots, E, F), "grouped: mid");
+        /* Feed both down paths the same activations to isolate their dots. */
+        require_ok(ds4_gpu_qwen4_moe_down_grouped_tensor(part, ref_mid, gsel, lists, counts, groups, cap, a->base, a->size,
+                                                         down, down_type, NE, T, slots, F, E), "grouped: down");
+        require_ok(ds4_gpu_end_commands(), "grouped commands complete");
 
+        float *am = download(ref_mid, nm), *bm = download(mid, nm);
+        float *ap = download(ref_part, np), *bp = download(part, np);
+        char name[96];
+        snprintf(name, sizeof(name), "grouped mid type %u T=%u vs T=1", gate_type, T);
+        check_exact_f32(name, bm, am, nm);
+        snprintf(name, sizeof(name), "grouped down types %u/%u T=%u vs T=1", gate_type, down_type, T);
+        check_exact_f32(name, bp, ap, np);
+        printf("  MoE grouped kernels: types %u/%u T=%u byte-exact against the per-token kernels under expert reuse\n",
+               gate_type, down_type, T);
+
+        free(bp); free(ap); free(bm); free(am);
+        ds4_gpu_tensor_free(part); ds4_gpu_tensor_free(mid);
+        ds4_gpu_tensor_free(ref_part); ds4_gpu_tensor_free(ref_mid);
+        ds4_gpu_tensor_free(groups); ds4_gpu_tensor_free(counts); ds4_gpu_tensor_free(lists);
+        ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
+        free(sel); free(x);
+    }
+}
+
+static void check_moe_grouped_ref(const char *name, const float *got, const double *ref, uint64_t n) {
+    double max_error = 0.0, sum_error = 0.0, scale = 1e-6;
+    for (uint64_t i = 0; i < n; i++) {
+        require_ok(isfinite(got[i]), "grouped MoE finite output");
+        const double error = fabs((double)got[i] - ref[i]);
+        max_error = fmax(max_error, error);
+        sum_error += error;
+        scale = fmax(scale, fabs(ref[i]));
+    }
+    const double mean_error = sum_error / (double)n;
+    printf("  %-44s max|d|=%.3e mean|d|=%.3e (scale %.3e)\n", name, max_error, mean_error, scale);
+    require_ok(max_error <= 2e-5 * scale && mean_error <= 2e-6 * scale, name);
+}
+
+static void test_moe_grouped_ref_types(arena_t *a, uint32_t gate_type, uint32_t down_type) {
+    const uint32_t E = 768, F = 512, D = 259, NE = 8, slots = 3, guard = 16;
+    double *gate_w, *up_w, *down_w;
+    const uint64_t gate = arena_tier(a, gate_type, (uint64_t)NE * F, E, &gate_w);
+    const uint64_t up = arena_tier(a, gate_type, (uint64_t)NE * F, E, &up_w);
+    const uint64_t down = arena_tier(a, down_type, (uint64_t)NE * D, F, &down_w);
+    const uint32_t tokens[] = {2u, 8u, 16u, 33u};
+    for (uint32_t k = 0; k < sizeof(tokens) / sizeof(tokens[0]); k++) {
+        const uint32_t T = tokens[k], cap = T + 7u, pairs = T * slots;
+        const uint64_t nm = (uint64_t)pairs * F, np = (uint64_t)pairs * D;
+        float *x = rand_vec((uint64_t)T * E, 1.0f);
+        int32_t sel[33u * 3u];
+        for (uint32_t t = 0; t < T; t++) {
+            /* Hot expert with several groups, uneven tails and one empty expert. */
+            sel[t * slots] = 0;
+            sel[t * slots + 1u] = (int32_t)(1u + t % 3u);
+            sel[t * slots + 2u] = (int32_t)(4u + t % 3u);
+        }
+        sel[1] = -1;
+        sel[2] = (int32_t)NE;
+        double *ref_mid = calloc(nm, sizeof(*ref_mid)), *ref_part = calloc(np, sizeof(*ref_part));
+        require_ok(ref_mid && ref_part, "grouped MoE CPU reference allocation");
+        for (uint32_t p = 0; p < pairs; p++) {
+            const uint32_t expert = (uint32_t)sel[p];
+            if (expert >= NE) continue;
+            const float *xr = x + (uint64_t)(p / slots) * E;
+            double *mr = ref_mid + (uint64_t)p * F;
+            for (uint32_t f = 0; f < F; f++) {
+                const uint64_t w = ((uint64_t)expert * F + f) * E;
+                double g = 0.0, u = 0.0;
+                for (uint32_t c = 0; c < E; c++) {
+                    g += gate_w[w + c] * xr[c];
+                    u += up_w[w + c] * xr[c];
+                }
+                mr[f] = silu_d(g) * u;
+            }
+            for (uint32_t d = 0; d < D; d++) {
+                const double *w = down_w + ((uint64_t)expert * D + d) * F;
+                double v = 0.0;
+                for (uint32_t f = 0; f < F; f++) v += w[f] * mr[f];
+                ref_part[(uint64_t)p * D + d] = v;
+            }
+        }
+        ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
+        ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)pairs * sizeof(*sel));
+        ds4_gpu_tensor *lists = ds4_gpu_tensor_alloc((uint64_t)NE * cap * sizeof(int32_t));
+        ds4_gpu_tensor *counts = ds4_gpu_tensor_alloc(NE * sizeof(int32_t));
+        ds4_gpu_tensor *groups = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_moe_groups_bytes(T, slots));
+        ds4_gpu_tensor *mid = upload(NULL, nm + guard), *part = upload(NULL, np + guard);
+        require_ok(gsel && lists && counts && groups &&
+                   ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)pairs * sizeof(*sel)), "grouped MoE routing");
+        const float sentinel = -1234.5f;
+        require_ok(ds4_gpu_tensor_fill_f32(mid, sentinel, nm + guard) &&
+                   ds4_gpu_tensor_fill_f32(part, sentinel, np + guard), "grouped MoE sentinels");
+        require_ok(ds4_gpu_begin_commands() &&
+                   ds4_gpu_qwen4_moe_build_grouped_lists_tensor(lists, counts, groups, gsel, T, slots, NE, cap, F, D) &&
+                   ds4_gpu_qwen4_moe_mid_grouped_tensor(mid, gx, gsel, lists, counts, groups, cap, a->base, a->size,
+                                                        gate, up, gate_type, NE, T, slots, E, F) &&
+                   ds4_gpu_qwen4_moe_down_grouped_tensor(part, mid, gsel, lists, counts, groups, cap, a->base, a->size,
+                                                         down, down_type, NE, T, slots, F, D) &&
+                   ds4_gpu_end_commands(), "grouped MoE indirect batch");
+        float *got_mid = download(mid, nm + guard), *got_part = download(part, np + guard);
+        char name[96];
+        snprintf(name, sizeof(name), "grouped mid type %u T=%u vs CPU", gate_type, T);
+        check_moe_grouped_ref(name, got_mid, ref_mid, nm);
+        snprintf(name, sizeof(name), "grouped down types %u/%u T=%u vs CPU", gate_type, down_type, T);
+        check_moe_grouped_ref(name, got_part, ref_part, np);
+        for (uint32_t i = 0; i < guard; i++) {
+            require_ok(got_mid[nm + i] == sentinel && got_part[np + i] == sentinel, "grouped MoE output guards");
+        }
+        free(got_part); free(got_mid); free(ref_part); free(ref_mid); free(x);
+        ds4_gpu_tensor_free(part); ds4_gpu_tensor_free(mid); ds4_gpu_tensor_free(groups);
+        ds4_gpu_tensor_free(counts); ds4_gpu_tensor_free(lists); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
+    }
+    free(gate_w); free(up_w); free(down_w);
+}
+
+static void test_moe_grouped_all(arena_t *a) {
+    test_moe_grouped(a, 12u, 39u, false);
+    test_moe_grouped(a, 12u, 12u, false);
+    const uint32_t types[][2] = {{23u, 13u}, {12u, 13u}, {13u, 14u}, {13u, 13u}, {12u, 12u}, {12u, 39u}};
+    for (uint32_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        test_moe_grouped_ref_types(a, types[i][0], types[i][1]);
+    }
+    /* Preserve the fixture sequence of the full suite. */
+    const uint32_t saved_rng = g_rng;
+    const uint32_t mid_types[] = {12u, 13u, 23u}, down_types[] = {13u, 14u};
+    for (size_t m = 0; m < sizeof(mid_types) / sizeof(mid_types[0]); m++) {
+        for (size_t d = 0; d < sizeof(down_types) / sizeof(down_types[0]); d++) {
+            /* Q5_K/Q5_K also covers the MTP layer at its 2048/512 widths. */
+            test_moe_grouped(a, mid_types[m], down_types[d], true);
+        }
+    }
+    g_rng = saved_rng;
+}
 #endif
 
 static void test_hc_pair_groups(arena_t *a) {
@@ -5012,12 +5158,15 @@ int main(void) {
 #ifdef __APPLE__
     const char *q8_rows_only = getenv("DS4_TEST_QWEN4_Q8_ROWS_ONLY");
     const bool run_q8_rows = q8_rows_only && strcmp(q8_rows_only, "1") == 0;
+    const char *grouped_only = getenv("DS4_TEST_QWEN4_MOE_GROUPED_ONLY");
+    const bool run_grouped = grouped_only && strcmp(grouped_only, "1") == 0;
 #endif
     arena_t arena;
     arena.size = (uint64_t)(getenv("QWEN4_MOE_PACK_BENCH") || getenv("QWEN4_MOE_DECODE_BENCH") ? 8192u :
                             run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 3072u) << 20;  /* both test sets */
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
+    if (run_grouped) arena.size = 256ull << 20;
 #endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
@@ -5028,6 +5177,12 @@ int main(void) {
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
 
 #ifdef __APPLE__
+    if (run_grouped) {
+        test_moe_grouped_all(&arena);
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        return 0;
+    }
     if (run_q8_rows) {
         test_qwen4_q8_decode_rows(&arena);
         ds4_gpu_cleanup();
@@ -5154,8 +5309,7 @@ int main(void) {
     test_hc_pair_groups(&arena);
     test_mv_ext_groups(&arena);
 #ifdef __APPLE__
-    test_moe_grouped(&arena, 39u);
-    test_moe_grouped(&arena, 12u);
+    test_moe_grouped_all(&arena);
 #endif
     test_hc_mix_prefetch(&arena);
     test_m1_reuse(&arena, false, NULL);

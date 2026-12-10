@@ -61265,7 +61265,7 @@ static const ds4_vision_span *qwen4_fake_spans(size_t *count) {
     X(qg) X(kp) X(vp) X(iq) X(ik) X(q) X(gate) X(iqn) X(attn_o) \
     X(score) X(tile_max) X(sel_blocks) X(sel_tokens) X(n_sel) X(attn_part) \
     X(router) X(selected) X(weights) X(mid) X(part) X(sh_gate_logit) \
-    X(moe_lists) X(moe_counts) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
+    X(moe_lists) X(moe_counts) X(moe_groups) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
     X(hc_u) X(hc_lo_act)
 
 typedef struct ds4_qwen4_gpu_graph {
@@ -61285,7 +61285,7 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *qg, *kp, *vp, *iq, *ik, *q, *gate, *iqn, *attn_o;
     ds4_gpu_tensor *score, *tile_max, *sel_blocks, *sel_tokens, *n_sel, *attn_part;
     ds4_gpu_tensor *router, *selected, *weights, *mid, *part, *sh_gate_logit;
-    ds4_gpu_tensor *moe_lists, *moe_counts, *sh_gate, *sh_up, *sh_mid, *sh_out, *hc_u, *hc_lo_act;
+    ds4_gpu_tensor *moe_lists, *moe_counts, *moe_groups, *sh_gate, *sh_up, *sh_mid, *sh_out, *hc_u, *hc_lo_act;
     ds4_gpu_tensor *logits;
     /* Arena only, grown on demand: one logit row per batch member, the
      * attention rows' cache table (one entry per row and layer) and their
@@ -61759,6 +61759,12 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(sh_gate_logit, T);
     QWEN4_ALLOC(moe_lists, (uint64_t)DS4_N_EXPERT * T);
     QWEN4_ALLOC(moe_counts, DS4_N_EXPERT);
+#ifdef DS4_HAS_QWEN4_METAL
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+        g->moe_groups = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_moe_groups_bytes(T, DS4_N_EXPERT_USED));
+        ok = ok && g->moe_groups;
+    }
+#endif
     QWEN4_ALLOC(sh_gate, T * DS4_N_FF_EXP);
     QWEN4_ALLOC(sh_up, T * DS4_N_FF_EXP);
     QWEN4_ALLOC(sh_mid, T * DS4_N_FF_EXP);
@@ -62797,6 +62803,16 @@ static bool qwen4_moe_profile_boundary(bool enabled, double *last, double *elaps
     return glm_graph_begin_commands_if_needed();
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
+static uint32_t qwen4_moe_mm_min(void) {
+    const char *env = getenv("DS4_QWEN4_MOE_MM_MIN");
+    if (!env || env[0] < '0' || env[0] > '9') return 64u;
+    char *end;
+    const unsigned long v = strtoul(env, &end, 10);
+    return *end == '\0' && v >= 1u && v <= UINT32_MAX ? (uint32_t)v : 64u;
+}
+#endif
+
 static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                 uint32_t il, uint32_t T, bool last_only) {
 #ifndef DS4_HAS_QWEN4_METAL
@@ -62841,18 +62857,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         bound = true;
         T = 1u;
     }
-    /* Prefill-sized batches route each expert's tokens through tiled GEMMs
-     * (weights read once per 32 tokens) and run the shared expert as dense
-     * GEMMs; decode keeps the per-(token, slot) row kernels with the shared
-     * expert as an extra slot. */
-    /* The tiled expert GEMM pays when each expert sees enough tokens to fill a
-     * tile: a prefill chunk of 8192 rows gives every one of the 512 experts
-     * about 160 of them.  A decode batch does not - sixteen rows spread ten
-     * choices each over 512 experts, so an expert averages a third of a token
-     * and the tiles run nearly empty.  Above this row count the GEMM wins;
-     * below it the per-token expert path does, by 4% at sixteen rows. */
+    /* Tiled GEMMs pay when experts see enough tokens to fill their tiles.
+     * Small batches use row kernels, with grouped weights when supported. */
 #ifdef DS4_HAS_QWEN4_METAL
-    const uint32_t mm_min = 64u;
+    const bool qwen35 = DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
+    const uint32_t mm_min = qwen35 && !g->ssd_streaming ? qwen4_moe_mm_min() : 64u;
 #else
     /* At 64 rows the BF16 tile still costs about as much as the row kernel
      * on GB10 and gfx1151. By 256 rows each expert has enough work to reuse it. */
@@ -62866,9 +62875,15 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #ifdef DS4_HAS_QWEN4_METAL
-    /* The shared expert uses the same matrix shape regardless of where routed
-     * weights live; a slot has one weight type for gate and up. */
-    const bool shared_dense = (T > 8u || l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
+    const uint32_t gate_type = l->ffn_gate_exps->type, down_type = l->ffn_down_exps->type;
+    const bool same_gate_up = l->ffn_up_exps->type == gate_type;
+    const bool compact_grouped = qwen35 && !g->ssd_streaming && T >= 2u && T <= mm_min && same_gate_up &&
+        (gate_type == DS4_TENSOR_Q4_K || gate_type == DS4_TENSOR_Q5_K || gate_type == DS4_TENSOR_IQ4_XS) &&
+        (down_type == DS4_TENSOR_Q4_K || down_type == DS4_TENSOR_Q5_K ||
+         down_type == DS4_TENSOR_Q6_K || down_type == DS4_TENSOR_MXFP4);
+    /* Grouped routed projections have no shared slot. Use dense shared
+     * projections on both sides of the grouped A/B switch. */
+    const bool shared_dense = (compact_grouped || T > 8u || l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #else
@@ -62954,37 +62969,34 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                 elapsed[4] * 1e3, elapsed[5] * 1e3, elapsed[6] * 1e3);
         goto done;
     }
-    /* A decode batch runs the shared expert as dense projections over its
-     * rows, as the prefill path does: as a slot of the per-token kernels it
-     * is read once per row, 5 MB of Q8 per row and layer.  Single tokens and
-     * verify rows keep the slot, which has one weight type for gate and up;
-     * mixed-precision files that quantize them differently go dense. */
+    /* Dense shared projections reuse weights across the batch. The shared
+     * slot in the per-row kernels uses one weight type for gate and up. */
     if (ok && shared_dense) {
         ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
              qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
              ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
              qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
     }
-    /* Sixteen rows pick ten experts each but only a third as many distinct
-     * ones: the grouped kernels read every expert once per four rows that
-     * chose it instead of once per row, each row's arithmetic unchanged.
-     * DS4_QWEN4_MOE_NO_GROUP=1 keeps the per-row kernels for A/B. */
 #ifdef DS4_HAS_QWEN4_METAL
-    const bool grouped = shared_dense && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
-        l->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
-        (l->ffn_down_exps->type == DS4_TENSOR_MXFP4 ||
-         (l->ffn_down_exps->type == DS4_TENSOR_Q4_K && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && T <= mm_min)) &&
+    const bool legacy_grouped = !qwen35 && same_gate_up && gate_type == DS4_TENSOR_Q4_K &&
+        down_type == DS4_TENSOR_MXFP4;
+    const bool grouped = shared_dense && (compact_grouped || legacy_grouped) &&
         getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
     if (ok && grouped) {
-        ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
-                                                  DS4_N_EXPERT, g->cap_tokens) &&
+        ds4_gpu_tensor *groups = compact_grouped ? g->moe_groups : NULL;
+        ok = compact_grouped ?
+            ds4_gpu_qwen4_moe_build_grouped_lists_tensor(g->moe_lists, g->moe_counts, groups, g->selected,
+                T, DS4_N_EXPERT_USED, DS4_N_EXPERT, g->cap_tokens, DS4_N_FF_EXP, DS4_N_EMBD) :
+            ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected,
+                T, DS4_N_EXPERT_USED, DS4_N_EXPERT, g->cap_tokens);
+        ok = ok &&
              ds4_gpu_qwen4_moe_mid_grouped_tensor(g->mid, g->mixed, g->selected, g->moe_lists, g->moe_counts,
-                                                  g->cap_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
-                                                  l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
+                                                  groups, g->cap_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
+                                                  l->ffn_up_exps->abs_offset, gate_type, DS4_N_EXPERT, T,
                                                   DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP) &&
              ds4_gpu_qwen4_moe_down_grouped_tensor(g->part, g->mid, g->selected, g->moe_lists, g->moe_counts,
-                                                   g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
-                                                   l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
+                                                   groups, g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
+                                                   down_type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
                                                    DS4_N_FF_EXP, DS4_N_EMBD);
     } else
 #endif

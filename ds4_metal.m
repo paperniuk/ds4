@@ -51914,8 +51914,12 @@ enum {
     QWEN4_K_MOE_DOWN_MXFP4_PF,
     QWEN4_K_MOE_DOWN_REDUCE,
     QWEN4_K_MOE_MID_Q4K_GROUPED,
+    QWEN4_K_MOE_MID_Q5K_GROUPED,
+    QWEN4_K_MOE_MID_IQ4_XS_GROUPED,
     QWEN4_K_MOE_DOWN_MXFP4_GROUPED,
     QWEN4_K_MOE_DOWN_Q4K_GROUPED,
+    QWEN4_K_MOE_DOWN_Q5K_GROUPED,
+    QWEN4_K_MOE_DOWN_Q6K_GROUPED,
     QWEN4_K_MOE_REDUCE,
     QWEN4_K_HC_COMBINE_NORM,
     QWEN4_K_HC_COMBINE_NORM_BF16,
@@ -51924,6 +51928,7 @@ enum {
     QWEN4_K_MTP_COMBINE,
     QWEN4_K_GDN_FRONT,
     QWEN4_K_MOE_BUILD_LISTS,
+    QWEN4_K_MOE_BUILD_GROUPED_LISTS,
     QWEN4_K_MOE_MM_MID,
     QWEN4_K_MOE_MM_MID_NT1,
     QWEN4_K_MOE_MM_MID_NT2,
@@ -52117,8 +52122,12 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_down_mxfp4_pf",
     "kernel_qwen4_moe_down_reduce",
     "kernel_qwen4_moe_mid_q4k_grouped",
+    "kernel_qwen4_moe_mid_q5k_grouped",
+    "kernel_qwen4_moe_mid_iq4_xs_grouped",
     "kernel_qwen4_moe_down_mxfp4_grouped",
     "kernel_qwen4_moe_down_q4k_grouped",
+    "kernel_qwen4_moe_down_q5k_grouped",
+    "kernel_qwen4_moe_down_q6k_grouped",
     "kernel_qwen4_moe_reduce",
     "kernel_qwen4_hc_combine_norm_f16",
     "kernel_qwen4_hc_combine_norm_bf16",
@@ -52127,6 +52136,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_mtp_combine",
     "kernel_qwen4_gdn_front",
     "kernel_qwen4_moe_build_lists",
+    "kernel_qwen4_moe_build_grouped_lists",
     "kernel_qwen4_moe_mm_mid",
     "kernel_qwen4_moe_mm_mid_nt1",
     "kernel_qwen4_moe_mm_mid_nt2",
@@ -52402,10 +52412,10 @@ static uint32_t qwen4_moe_mv_groups(uint32_t type, uint32_t width) {
 /* resident: buffers the kernel reaches through GPU addresses rather than
  * bindings (the decode batch's per-session caches); they are made resident
  * for this dispatch. */
-static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len,
-                                   const qwen4_bind *binds, int n_binds,
-                                   MTLSize grid, MTLSize tg, NSUInteger tg_mem,
-                                   const qwen4_bind *resident, uint32_t n_resident) {
+static int qwen4_dispatch_grid(int kernel, const void *args, size_t args_len,
+                               const qwen4_bind *binds, int n_binds,
+                               MTLSize grid, const qwen4_bind *indirect, MTLSize tg, NSUInteger tg_mem,
+                               const qwen4_bind *resident, uint32_t n_resident) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
         const bool addresses = g_qwen4_stream_weights && g_qwen4_stream_weights->addresses;
@@ -52534,10 +52544,22 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
             for (uint32_t i = 0; i < n_resident; i++) res[i] = resident[i].buf;
             [enc useResources:res count:n_resident usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        if (indirect) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:indirect->buf indirectBufferOffset:indirect->off
+                                   threadsPerThreadgroup:tg];
+        } else {
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, qwen4_kernel_names[kernel]);
     }
+}
+
+static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len,
+                                   const qwen4_bind *binds, int n_binds,
+                                   MTLSize grid, MTLSize tg, NSUInteger tg_mem,
+                                   const qwen4_bind *resident, uint32_t n_resident) {
+    return qwen4_dispatch_grid(kernel, args, args_len, binds, n_binds, grid, NULL, tg, tg_mem, resident, n_resident);
 }
 
 static int qwen4_dispatch(int kernel, const void *args, size_t args_len,
@@ -54106,17 +54128,57 @@ int ds4_gpu_qwen4_moe_down_tensor(
                           MTLSizeMake(32u * nsg, 1, 1), 0);
 }
 
-/* Decode batch over its distinct experts (kernel_qwen4_moe_mid_q4k_grouped):
- * Q4_K gate/up, no shared slot, per-expert pair lists from
- * ds4_gpu_qwen4_moe_build_lists_tensor.  Same grid as the per-token kernel;
- * the pairs that do not own their expert return. */
+enum {
+    QWEN4_MOE_GROUPED_MID_NSG = 2u,
+    QWEN4_MOE_GROUPED_DOWN_NSG = 4u,
+    QWEN4_MOE_GROUPED_GRID_BYTES = sizeof(MTLDispatchThreadgroupsIndirectArguments),
+    QWEN4_MOE_GROUPED_HEADER_BYTES = 2u * QWEN4_MOE_GROUPED_GRID_BYTES,
+};
+_Static_assert(QWEN4_MOE_GROUPED_HEADER_BYTES == 6u * sizeof(uint32_t), "Qwen grouped MoE grid header");
+
+uint64_t ds4_gpu_qwen4_moe_groups_bytes(uint32_t n_tokens, uint32_t n_slots) {
+    return QWEN4_MOE_GROUPED_HEADER_BYTES + (uint64_t)n_tokens * n_slots * 2u * sizeof(uint32_t);
+}
+
+static bool qwen4_bind_grouped_routing(qwen4_bind *b, const ds4_gpu_tensor *selected,
+                                       const ds4_gpu_tensor *groups, const qwen4_moe_args *args) {
+    if (groups) {
+        return qwen4_bind_tensor(b, groups, ds4_gpu_qwen4_moe_groups_bytes(args->n_tokens, args->n_slots), "moe groups");
+    }
+    return qwen4_bind_tensor(b, selected, (uint64_t)args->n_tokens * args->n_slots * sizeof(int32_t), "moe selected");
+}
+
+static int qwen4_moe_dispatch_grouped(int kernel, const qwen4_moe_args *args, qwen4_bind *b, int n_binds,
+                                      int routing_slot, bool down, bool compact) {
+    const struct {
+        qwen4_moe_args projection;
+        uint32_t compact_groups;
+    } grouped = { *args, compact };
+    const uint32_t nsg = down ? QWEN4_MOE_GROUPED_DOWN_NSG : QWEN4_MOE_GROUPED_MID_NSG;
+    const uint32_t rows_per_tg = 2u * nsg;
+    const MTLSize tg = MTLSizeMake(32u * nsg, 1, 1);
+    const MTLSize grid = MTLSizeMake((args->out_rows + rows_per_tg - 1u) / rows_per_tg, args->n_slots, args->n_tokens);
+    if (!compact) return qwen4_dispatch(kernel, &grouped, sizeof(grouped), b, n_binds, grid, tg, 0);
+    qwen4_bind indirect = b[routing_slot];
+    if (down) indirect.off += QWEN4_MOE_GROUPED_GRID_BYTES;
+    b[routing_slot].off += QWEN4_MOE_GROUPED_HEADER_BYTES;
+    return qwen4_dispatch_grid(kernel, &grouped, sizeof(grouped), b, n_binds, grid, &indirect, tg, 0, NULL, 0u);
+}
+
+/* Grouped routed projections use per-expert pair lists and dense shared projections. */
 int ds4_gpu_qwen4_moe_mid_grouped_tensor(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
-        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *groups, uint32_t list_cap,
         const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t in_dim, uint32_t ff_dim) {
-    if (weight_type != 12u || (in_dim % 256u) != 0) return 0;
+    int kernel;
+    switch (weight_type) {
+    case 12u: kernel = QWEN4_K_MOE_MID_Q4K_GROUPED; break;
+    case 13u: kernel = QWEN4_K_MOE_MID_Q5K_GROUPED; break;
+    case DS4_METAL_TENSOR_IQ4_XS: kernel = QWEN4_K_MOE_MID_IQ4_XS_GROUPED; break;
+    default: return 0;
+    }
     const uint32_t row_bytes = qwen4_expert_row_bytes(weight_type, in_dim);
     const uint64_t expert_bytes = (uint64_t)row_bytes * ff_dim;
     qwen4_moe_args args = { n_tokens, n_slots, in_dim, ff_dim, weight_type, row_bytes, expert_bytes,
@@ -54125,28 +54187,31 @@ int ds4_gpu_qwen4_moe_mid_grouped_tensor(
     if (n_tokens == 0 || n_slots == 0 || row_bytes == 0 || ff_dim == 0 || list_cap == 0 ||
         !qwen4_bind_weight(&b[0], model_map, model_size, gate_offset, expert_bytes * n_total_expert, "moe gate experts") ||
         !qwen4_bind_weight(&b[1], model_map, model_size, up_offset, expert_bytes * n_total_expert, "moe up experts") ||
-        !qwen4_bind_tensor(&b[2], selected, (uint64_t)n_tokens * n_slots * sizeof(int32_t), "moe selected") ||
+        !qwen4_bind_grouped_routing(&b[2], selected, groups, &args) ||
         !qwen4_bind_tensor(&b[3], x, (uint64_t)n_tokens * in_dim * sizeof(float), "moe input") ||
         !qwen4_bind_tensor(&b[4], mid, (uint64_t)n_tokens * n_slots * ff_dim * sizeof(float), "moe mid") ||
         !qwen4_bind_tensor(&b[5], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
         !qwen4_bind_tensor(&b[6], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts")) {
         return 0;
     }
-    const uint32_t nsg = 2u, rows_per_tg = 2u * nsg;
-    return qwen4_dispatch(QWEN4_K_MOE_MID_Q4K_GROUPED, &args, sizeof(args), b, 7,
-                          MTLSizeMake((ff_dim + rows_per_tg - 1) / rows_per_tg, n_slots, n_tokens),
-                          MTLSizeMake(32u * nsg, 1, 1), 0);
+    return qwen4_moe_dispatch_grouped(kernel, &args, b, 7, 2, false, groups != NULL);
 }
 
 /* Group the down projection on the same expert lists as gate and up. */
 int ds4_gpu_qwen4_moe_down_grouped_tensor(
         ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
-        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *groups, uint32_t list_cap,
         const void *model_map, uint64_t model_size, uint64_t down_offset,
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t ff_dim, uint32_t out_dim) {
-    const bool q4k = weight_type == 12u;
-    if ((!q4k && weight_type != 39u) || ff_dim % (q4k ? 256u : 32u) != 0) return 0;
+    int kernel;
+    switch (weight_type) {
+    case 12u: kernel = QWEN4_K_MOE_DOWN_Q4K_GROUPED; break;
+    case 13u: kernel = QWEN4_K_MOE_DOWN_Q5K_GROUPED; break;
+    case 14u: kernel = QWEN4_K_MOE_DOWN_Q6K_GROUPED; break;
+    case 39u: kernel = QWEN4_K_MOE_DOWN_MXFP4_GROUPED; break;
+    default: return 0;
+    }
     const uint32_t row_bytes = qwen4_expert_row_bytes(weight_type, ff_dim);
     const uint64_t expert_bytes = (uint64_t)row_bytes * out_dim;
     qwen4_moe_args args = { n_tokens, n_slots, ff_dim, out_dim, weight_type, row_bytes, expert_bytes,
@@ -54154,17 +54219,14 @@ int ds4_gpu_qwen4_moe_down_grouped_tensor(
     qwen4_bind b[6];
     if (n_tokens == 0 || n_slots == 0 || row_bytes == 0 || out_dim == 0 || list_cap == 0 ||
         !qwen4_bind_weight(&b[0], model_map, model_size, down_offset, expert_bytes * n_total_expert, "moe down experts") ||
-        !qwen4_bind_tensor(&b[1], selected, (uint64_t)n_tokens * n_slots * sizeof(int32_t), "moe selected") ||
+        !qwen4_bind_grouped_routing(&b[1], selected, groups, &args) ||
         !qwen4_bind_tensor(&b[2], mid, (uint64_t)n_tokens * n_slots * ff_dim * sizeof(float), "moe mid") ||
         !qwen4_bind_tensor(&b[3], part, (uint64_t)n_tokens * n_slots * out_dim * sizeof(float), "moe partial") ||
         !qwen4_bind_tensor(&b[4], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
         !qwen4_bind_tensor(&b[5], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts")) {
         return 0;
     }
-    const uint32_t nsg = 4u, rows_per_tg = 2u * nsg;
-    return qwen4_dispatch(q4k ? QWEN4_K_MOE_DOWN_Q4K_GROUPED : QWEN4_K_MOE_DOWN_MXFP4_GROUPED, &args, sizeof(args), b, 6,
-                          MTLSizeMake((out_dim + rows_per_tg - 1) / rows_per_tg, n_slots, n_tokens),
-                          MTLSizeMake(32u * nsg, 1, 1), 0);
+    return qwen4_moe_dispatch_grouped(kernel, &args, b, 6, 1, true, groups != NULL);
 }
 
 /* Single-token routed down rows with kernel_qwen4_moe_reduce folded in (see
@@ -54240,19 +54302,44 @@ int ds4_gpu_qwen4_moe_reduce_tensor(
                           MTLSizeMake((dim + 255) / 256, n_tokens, 1), MTLSizeMake(256, 1, 1), 0);
 }
 
-int ds4_gpu_qwen4_moe_build_lists_tensor(
-        ds4_gpu_tensor *lists, ds4_gpu_tensor *counts, const ds4_gpu_tensor *selected,
-        uint32_t n_tokens, uint32_t n_slots, uint32_t n_expert, uint32_t list_cap) {
-    qwen4_moe_mm_args args = { n_tokens, n_slots, 0, 0, 0, 0, 0, list_cap, 0, n_expert, 0, 0, 0, 0, {0}, 0 };
-    qwen4_bind b[3];
+static int qwen4_moe_build_lists_tensor(
+        ds4_gpu_tensor *lists, ds4_gpu_tensor *counts, ds4_gpu_tensor *groups, const ds4_gpu_tensor *selected,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t n_expert, uint32_t list_cap,
+        uint32_t mid_tiles, uint32_t down_tiles) {
+    const struct {
+        uint32_t n_tokens, n_slots, n_expert, list_cap, mid_tiles, down_tiles;
+    } args = { n_tokens, n_slots, n_expert, list_cap, mid_tiles, down_tiles };
+    qwen4_bind b[4];
     if (n_tokens == 0 || n_slots == 0 || n_expert == 0 || n_expert > 512 || list_cap == 0 ||
         !qwen4_bind_tensor(&b[0], selected, (uint64_t)n_tokens * n_slots * sizeof(int32_t), "moe selected") ||
         !qwen4_bind_tensor(&b[1], lists, (uint64_t)n_expert * list_cap * sizeof(int32_t), "moe lists") ||
         !qwen4_bind_tensor(&b[2], counts, (uint64_t)n_expert * sizeof(int32_t), "moe counts")) {
         return 0;
     }
-    return qwen4_dispatch(QWEN4_K_MOE_BUILD_LISTS, &args, sizeof(args), b, 3,
+    if (groups) {
+        if (!qwen4_bind_tensor(&b[3], groups, ds4_gpu_qwen4_moe_groups_bytes(n_tokens, n_slots), "moe groups")) return 0;
+    } else {
+        b[3] = b[2];
+    }
+    return qwen4_dispatch(groups ? QWEN4_K_MOE_BUILD_GROUPED_LISTS : QWEN4_K_MOE_BUILD_LISTS, &args, sizeof(args), b, 4,
                           MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_moe_build_lists_tensor(
+        ds4_gpu_tensor *lists, ds4_gpu_tensor *counts, const ds4_gpu_tensor *selected,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t n_expert, uint32_t list_cap) {
+    return qwen4_moe_build_lists_tensor(lists, counts, NULL, selected, n_tokens, n_slots, n_expert, list_cap, 0u, 0u);
+}
+
+int ds4_gpu_qwen4_moe_build_grouped_lists_tensor(
+        ds4_gpu_tensor *lists, ds4_gpu_tensor *counts, ds4_gpu_tensor *groups, const ds4_gpu_tensor *selected,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t n_expert, uint32_t list_cap,
+        uint32_t ff_dim, uint32_t out_dim) {
+    const uint32_t mid_rows = 2u * QWEN4_MOE_GROUPED_MID_NSG;
+    const uint32_t down_rows = 2u * QWEN4_MOE_GROUPED_DOWN_NSG;
+    if (!groups || ff_dim == 0u || out_dim == 0u || (uint64_t)n_tokens * n_slots > INT32_MAX) return 0;
+    return qwen4_moe_build_lists_tensor(lists, counts, groups, selected, n_tokens, n_slots, n_expert, list_cap,
+                                        (ff_dim - 1u) / mid_rows + 1u, (out_dim - 1u) / down_rows + 1u);
 }
 
 /* Expert types the tiled GEMMs can stage: qwen4_mm_stage16 in qwen4.metal. */

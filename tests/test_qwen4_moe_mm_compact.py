@@ -126,7 +126,8 @@ def extract_cpu_code(host, metal):
     dispatch = extract(host, 'static uint32_t qwen4_moe_mm_dispatch_experts(')
     gpu_map = extract(metal, 'static inline uint qwen4_moe_mm_expert(')
     gpu_block = extract(metal, 'static inline uint2 qwen4_moe_mm_block(')
-    mid_wrapper = extract(host, 'int ds4_gpu_qwen4_moe_mm_mid_tensor(')
+    # the public wrapper forwards to the static body that owns the dispatch
+    mid_wrapper = extract(host, 'static int qwen4_moe_mm_mid_tensor(')
     down_wrapper = extract(host, 'int ds4_gpu_qwen4_moe_mm_down_tensor(')
     mid_empty = extract(mid_wrapper, 'if (!dispatch_experts)')
     down_empty = extract(down_wrapper, 'if (!dispatch_experts)')

@@ -1860,7 +1860,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     uint64_t gate_off, up_off, down_off, sg_off, su_off, sd_off;
     const bool q8 = wtype != 0u;
     const char *tier_name = wtype == 17u ? "iq2_xs" : wtype == 22u ? "iq2_s" : wtype == 18u ? "iq3_xxs" :
-                            wtype == 21u ? "iq3_s" : wtype == 23u ? "iq4_xs" : wtype == 42u ? "q2_0" : wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+                            wtype == 21u ? "iq3_s" : wtype == 23u ? "iq4_xs" : wtype == 42u ? "q2_0" : wtype == 12u ? "q4_K" : wtype == 13u ? "q5_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
     if (q8) {
         gate_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &gate_w);
         up_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &up_w);
@@ -2014,7 +2014,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gR = upload(R0, (uint64_t)T * 4 * E);
     ds4_gpu_tensor *ginj = upload(injv, (uint64_t)T * 4 * CH * 4);
     require_ok(ds4_gpu_qwen4_moe_reduce_tensor(gout, gpart, gw, gsg, NULL, gR, ginj, T, slots, n_out, E, 4), "moe reduce");
-    const char *dname = dtype == 20u ? "iq4_nl" : dtype == 42u ? "q2_0" : dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    const char *dname = dtype == 20u ? "iq4_nl" : dtype == 42u ? "q2_0" : dtype == 12u ? "q4_K" : dtype == 13u ? "q5_K" : dtype == 14u ? "q6_K" : dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: reduce+combine", dname, E, F, slots, T);
     check_tensor(name, gR, R_ref, (uint64_t)T * 4 * E, 2e-5);
     ds4_gpu_tensor_free(ginj); ds4_gpu_tensor_free(gR); free(R_ref); free(injv); free(R0);
@@ -2630,7 +2630,7 @@ static void test_moe_grouped_all(arena_t *a) {
     }
     /* Preserve the fixture sequence of the full suite. */
     const uint32_t saved_rng = g_rng;
-    const uint32_t mid_types[] = {12u, 13u, 23u}, down_types[] = {13u, 14u};
+    const uint32_t mid_types[] = {12u, 13u, 23u}, down_types[] = {12u, 13u, 14u};
     for (size_t m = 0; m < sizeof(mid_types) / sizeof(mid_types[0]); m++) {
         for (size_t d = 0; d < sizeof(down_types) / sizeof(down_types[0]); d++) {
             /* Q5_K/Q5_K also covers the MTP layer at its 2048/512 widths. */
@@ -4317,6 +4317,7 @@ static int bench_cold_fn(void *ud) {
 }
 
 static void bench_cold(arena_t *a) {
+    extern int ds4_gpu_hy4_end_timed_commands(double *gpu_ms);
     static const struct { const char *name; uint32_t type, in_dim, out_dim; double bpw; int mix; } cases[] = {
         { "bf16 hc down 10240->320", 30u, 10240, 320, 16.0, 0 },
         { "bf16 router 2560->512", 30u, 2560, 512, 16.0, 0 },
@@ -4336,8 +4337,12 @@ static void bench_cold(arena_t *a) {
     /* QWEN4_COLD_SPAN_MB=8 keeps the copies SLC-resident for a hot baseline */
     const char *span_env = getenv("QWEN4_COLD_SPAN_MB");
     const uint64_t span = (span_env && atoi(span_env) > 0 ? (uint64_t)atoi(span_env) : 160ull) << 20;
-    const uint64_t off0 = arena_alloc(a, span + (16ull << 20));
-    memset(a->base + off0, 0x11, span + (16ull << 20));   /* small finite weights, pages resident */
+    const bool run_moe_cold = !getenv("QWEN4_COLD_KQ") && !getenv("QWEN4_COLD_NT");
+    const uint32_t moe_ne = span <= (32ull << 20) ? 8u : 256u;
+    const uint64_t moe_need = run_moe_cold ? (uint64_t)moe_ne * 2ull * 512ull * 1408ull + (16ull << 20) : 0ull;
+    const uint64_t alloc_bytes = span + (16ull << 20) > moe_need ? span + (16ull << 20) : moe_need;
+    const uint64_t off0 = arena_alloc(a, alloc_bytes);
+    memset(a->base + off0, 0x11, alloc_bytes);   /* small finite weights, pages resident */
     cold_ctx c = { .a = a, .off0 = off0 };
     c.x = upload(NULL, 4ull * 3 * 10240);
     c.y = upload(NULL, 8ull * 49152);   /* eight rows of the widest case (QWEN4_COLD_KQ) */
@@ -4356,16 +4361,95 @@ static void bench_cold(arena_t *a) {
             for (uint32_t r = 0; r < c.copies; r++) require_ok(bench_cold_fn(&c), "warm");
             require_ok(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "warm sync");
         }
-        double best = 1e30;
+        double best = 1e30, best_gpu = 1e30;
         for (int rep = 0; rep < 3; rep++) {
+            double gpu_ms = 0.0;
             const double t0 = bench_now();
             require_ok(ds4_gpu_begin_commands(), "begin");
             for (uint32_t r = 0; r < 4 * c.copies; r++) require_ok(bench_cold_fn(&c), cases[k].name);
-            require_ok(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "sync");
+            require_ok(ds4_gpu_hy4_end_timed_commands(&gpu_ms) && ds4_gpu_synchronize(), "sync");
             const double us = 1e6 * (bench_now() - t0) / (4 * c.copies);
+            const double gus = 1e3 * gpu_ms / (4 * c.copies);
             if (us < best) best = us;
+            if (gus < best_gpu) best_gpu = gus;
         }
-        printf("  cold %-36s %7.1f us %6.1f GB/s (%.2f MB)\n", cases[k].name, best, bytes / best / 1e3, bytes / 1e6);
+        printf("  cold %-36s %7.1f us %6.1f GB/s (%.2f MB) [gpu %6.1f us %5.1f GB/s]\n",
+               cases[k].name, best, bytes / best / 1e3, bytes / 1e6, best_gpu, bytes / best_gpu / 1e3);
+    }
+    if (run_moe_cold) {
+        const uint32_t slots = 8u, E = 2048u, F = 512u, NSEL = 64u, CALLS = 256u;
+        static const struct { const char *name; uint32_t type; bool down; uint32_t row_bytes; } moe_cases[] = {
+            { "moe iq4_xs mid 8x(2048->512)", 23u, false, 8u * 136u },
+            { "moe q4_K   mid 8x(2048->512)", 12u, false, 8u * 144u },
+            { "moe q5_K   mid 8x(2048->512)", 13u, false, 8u * 176u },
+            { "moe q5_K   down 8x(512->2048)", 13u, true,  2u * 176u },
+            { "moe q6_K   down 8x(512->2048)", 14u, true,  2u * 210u },
+        };
+        int32_t *sel = malloc((uint64_t)NSEL * slots * sizeof(int32_t));
+        require_ok(sel != NULL, "cold moe sel");
+        uint32_t seed = 13579u;
+        for (uint32_t t = 0; t < NSEL; t++) {
+            for (uint32_t s = 0; s < slots; s++) {
+                int32_t e; bool dup;
+                do {
+                    seed = seed * 1664525u + 1013904223u;
+                    e = (int32_t)((seed >> 8) % moe_ne);
+                    dup = false;
+                    for (uint32_t q = 0; q < s; q++) dup |= sel[t * slots + q] == e;
+                } while (dup);
+                sel[t * slots + s] = e;
+            }
+        }
+        ds4_gpu_tensor *gsel[64];
+        for (uint32_t t = 0; t < NSEL; t++) {
+            gsel[t] = ds4_gpu_tensor_alloc(slots * sizeof(int32_t));
+            require_ok(gsel[t] && ds4_gpu_tensor_write(gsel[t], 0, sel + t * slots, slots * sizeof(int32_t)), "cold moe sel write");
+        }
+        free(sel);
+        float *xv = rand_vec(E, 1.0f), *mv = rand_vec((uint64_t)slots * F, 0.5f);
+        ds4_gpu_tensor *gx = upload(xv, E), *gm = upload(mv, (uint64_t)slots * F);
+        ds4_gpu_tensor *gmid = upload(NULL, (uint64_t)slots * F), *gpart = upload(NULL, (uint64_t)slots * E);
+        free(xv); free(mv);
+        const char *only = getenv("QWEN4_BENCH_ONLY");
+        for (uint32_t k = 0; k < sizeof(moe_cases) / sizeof(moe_cases[0]); k++) {
+            if (only && only[0] && !strstr(moe_cases[k].name, only)) continue;
+            const bool down = moe_cases[k].down;
+            const uint32_t type = moe_cases[k].type;
+            const uint64_t bytes = (uint64_t)slots * (down ? E : 2u * F) * moe_cases[k].row_bytes;
+            const uint64_t exp_bytes = (uint64_t)moe_ne * (down ? E : F) * moe_cases[k].row_bytes;
+            const uint64_t g_off = off0;
+            const uint64_t u_off = off0 + ((exp_bytes + 16383ull) & ~16383ull);
+            const double tw = bench_now();
+            while (bench_now() - tw < 0.3) {
+                require_ok(ds4_gpu_begin_commands(), "begin");
+                for (uint32_t r = 0; r < 64u; r++) {
+                    ds4_gpu_tensor *s = gsel[(r * 17u) % NSEL];
+                    if (down) require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gm, s, a->base, a->size, g_off, type, moe_ne, 1u, slots, F, E, 0u, UINT32_MAX), "cold moe warm down");
+                    else require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, s, a->base, a->size, g_off, u_off, type, moe_ne, 1u, slots, E, F, 0u, 0u, UINT32_MAX), "cold moe warm mid");
+                }
+                require_ok(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "warm sync");
+            }
+            double best = 1e30, best_gpu = 1e30;
+            for (int rep = 0; rep < 3; rep++) {
+                double gpu_ms = 0.0;
+                const double t0 = bench_now();
+                require_ok(ds4_gpu_begin_commands(), "begin");
+                for (uint32_t r = 0; r < CALLS; r++) {
+                    ds4_gpu_tensor *s = gsel[(r * 17u) % NSEL];
+                    if (down) require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gm, s, a->base, a->size, g_off, type, moe_ne, 1u, slots, F, E, 0u, UINT32_MAX), moe_cases[k].name);
+                    else require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, s, a->base, a->size, g_off, u_off, type, moe_ne, 1u, slots, E, F, 0u, 0u, UINT32_MAX), moe_cases[k].name);
+                }
+                require_ok(ds4_gpu_hy4_end_timed_commands(&gpu_ms) && ds4_gpu_synchronize(), "sync");
+                const double us = 1e6 * (bench_now() - t0) / CALLS;
+                const double gus = 1e3 * gpu_ms / CALLS;
+                if (us < best) best = us;
+                if (gus < best_gpu) best_gpu = gus;
+            }
+            printf("  cold %-36s %7.1f us %6.1f GB/s (%.2f MB) [gpu %6.1f us %5.1f GB/s]\n",
+                   moe_cases[k].name, best, bytes / best / 1e3, bytes / 1e6, best_gpu, bytes / best_gpu / 1e3);
+        }
+        for (uint32_t t = 0; t < NSEL; t++) ds4_gpu_tensor_free(gsel[t]);
+        ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gm); ds4_gpu_tensor_free(gmid); ds4_gpu_tensor_free(gpart);
     }
 }
 
@@ -5166,7 +5250,7 @@ int main(void) {
                             run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 3072u) << 20;  /* both test sets */
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
-    if (run_grouped) arena.size = 256ull << 20;
+    if (run_grouped) arena.size = 512ull << 20;
 #endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
@@ -5397,6 +5481,14 @@ int main(void) {
         test_moe_types(&arena, 16, 10, 2560, 640, 100, grid_types[i], 20u);
     }
     test_moe_types(&arena, 16, 10, 2560, 640, 100, 16u, 20u);
+    /* Qwen4-35B-A3B routed shapes (E=2048, F=512, 8 slots): exact CPU dequant check */
+    test_moe_types(&arena, 10, 8, 2048, 512, 1, 23u, 13u);
+    test_moe_types(&arena, 10, 8, 2048, 512, 1, 12u, 13u);
+    test_moe_types(&arena, 10, 8, 2048, 512, 1, 13u, 14u);
+    test_moe_types(&arena, 10, 8, 2048, 512, 1, 13u, 13u);
+    test_moe_types(&arena, 10, 8, 2048, 512, 1, 12u, 12u);
+    test_moe_types(&arena, 10, 8, 2048, 512, 2, 23u, 13u);
+    test_moe_types(&arena, 10, 8, 2048, 512, 2, 13u, 14u);
     test_moe(&arena, 8, 10, 2560, 640, 1, 0u);
     test_moe(&arena, 32, 10, 64, 32, 3, 8u);
     test_moe(&arena, 32, 10, 64, 32, 3, 0u);

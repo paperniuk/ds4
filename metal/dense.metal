@@ -799,6 +799,9 @@ kernel void NAME( \
     kernel_mul_mv_q8_0_f32_rows_tok_impl<NR0, NT>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
 }
 DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows8_tok2, 8, 2)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok2, 4, 2)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok3, 4, 3)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok4, 4, 4)
 #undef DS4_MUL_MV_Q8_0_ROWS_TOK
 
 #define DS4_MUL_MV_Q8_0_ROWS_SEQ(NAME, NR0, ...) \

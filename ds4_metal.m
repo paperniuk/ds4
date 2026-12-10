@@ -21310,6 +21310,16 @@ static int ds4_gpu_matmul_q8_0_rows_tensor_impl(
         if (rows_kernel) { dispatch.nr0 = 4; args.nr0 = 4; }
         const char *rows_name = round_bf16 == 2 ? "kernel_mul_mv_q8_0_f32_bf16io_rows_seq4" :
             round_bf16 == 1 ? "kernel_mul_mv_q8_0_f32_bf16_rows_seq4" : "kernel_mul_mv_q8_0_f32_rows_seq4";
+        /* Two to four rows: each weight block is loaded once into registers
+         * and applied to every row, with the same per-row arithmetic and
+         * reduction (M1 Max, Qwen4-35B-A3B, Q8_0 projections of a 2-row
+         * forward 9.6 -> 7.4 ms, 3 rows 14.0 -> 12.1).
+         * DS4_Q8_ROWS_SEQ=1 keeps the row-after-row kernel. */
+        static int rows_seq_env = -1;
+        if (rows_seq_env < 0) rows_seq_env = getenv("DS4_Q8_ROWS_SEQ") != NULL;
+        static const char *const tok_names[5] = { NULL, NULL, "kernel_mul_mv_q8_0_f32_rows4_tok2",
+            "kernel_mul_mv_q8_0_f32_rows4_tok3", "kernel_mul_mv_q8_0_f32_rows4_tok4" };
+        if (!rows_seq_env && !round_bf16 && n_rows >= 2u && n_rows <= 4u) rows_name = tok_names[n_rows];
 
         id<MTLComputePipelineState> pipeline =
             ds4_gpu_get_mul_mv_pipeline(rows_kernel ? rows_name : dispatch.function_name, dispatch.nsg);

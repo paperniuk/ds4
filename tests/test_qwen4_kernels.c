@@ -2241,6 +2241,47 @@ static void test_decode_fusions(arena_t *a) {
  * immutable input/weight snapshots catch binding or dispatch-size mistakes.
  * The standalone frozen-kernel oracle supplies the independent arithmetic
  * reference. This test pins the production host selection and bindings. */
+/* Two to eight decode rows through the exact row matvec equal one-row
+ * dispatches bit for bit, for the register-shared (2..4 rows) and the
+ * row-after-row (5..8 rows, or DS4_Q8_ROWS_SEQ=1) kernels. */
+static void test_q8_rows_exact_vs_t1(arena_t *a) {
+    const struct { uint32_t k, rows; } shapes[] = {
+        {2048u, 8192u}, {4096u, 2048u}, {2048u, 512u}, {8192u, 256u}, {2048u, 70000u},
+    };
+    for (uint32_t si = 0; si < sizeof(shapes) / sizeof(shapes[0]); si++) {
+        const uint32_t k = shapes[si].k, rows = shapes[si].rows;
+        double *sh;
+        const uint64_t off = arena_q8_0(a, rows, k, &sh, 0.05f);
+        free(sh);
+        float *x = rand_vec(8ull * k, 1.0f);
+        ds4_gpu_tensor *gx = upload(x, 8ull * k);
+        ds4_gpu_tensor *ref = upload(NULL, 8ull * rows), *got = upload(NULL, 8ull * rows);
+        for (uint32_t t = 0; t < 8u; t++) {
+            ds4_gpu_tensor *xv = ds4_gpu_tensor_view(gx, (uint64_t)t * k * 4u, (uint64_t)k * 4u);
+            ds4_gpu_tensor *ov = ds4_gpu_tensor_view(ref, (uint64_t)t * rows * 4u, (uint64_t)rows * 4u);
+            require_ok(xv && ov && ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(ov, a->base, a->size, off, k, rows, xv, 1u),
+                       "q8 rows exact one-row reference");
+            ds4_gpu_tensor_free(ov); ds4_gpu_tensor_free(xv);
+        }
+        float *pr = download(ref, 8ull * rows);
+        for (uint32_t pass = 0; pass < 2u; pass++) {
+            if (pass) setenv("DS4_Q8_ROWS_SEQ", "1", 1);
+            for (uint32_t T = 2; T <= 8u; T++) {
+                if (pass && T > 4u) break;
+                require_ok(ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(got, a->base, a->size, off, k, rows, gx, T),
+                           "q8 rows exact batch");
+                float *pg = download(got, (uint64_t)T * rows);
+                require_ok(memcmp(pg, pr, (uint64_t)T * rows * 4u) == 0, "q8 rows exact batch equals one-row dispatches");
+                free(pg);
+            }
+        }
+        unsetenv("DS4_Q8_ROWS_SEQ");
+        printf("  q8 exact rows %ux%u: 2..8 rows byte-exact with one-row dispatches\n", rows, k);
+        free(pr); free(x);
+        ds4_gpu_tensor_free(got); ds4_gpu_tensor_free(ref); ds4_gpu_tensor_free(gx);
+    }
+}
+
 static void test_qwen4_q8_decode_rows(arena_t *a) {
     const struct { uint32_t k, rows; } shapes[] = {
         {2560u, 10240u}, {2560u, 6144u}, {6144u, 2560u}, {2560u, 12288u},
@@ -5571,6 +5612,7 @@ int main(void) {
     }
     if (run_q8_rows) {
         test_qwen4_q8_decode_rows(&arena);
+        test_q8_rows_exact_vs_t1(&arena);
         ds4_gpu_cleanup();
         munmap(arena.base, arena.size);
         return 0;
@@ -5690,6 +5732,7 @@ int main(void) {
     test_decode_fusions(&arena);
 #ifdef __APPLE__
     test_qwen4_q8_decode_rows(&arena);
+    test_q8_rows_exact_vs_t1(&arena);
 #endif
     test_qwen4_argmax();
     test_hc_pair_groups(&arena);

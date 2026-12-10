@@ -1707,13 +1707,17 @@ static void test_attention_rows(arena_t *a, bool q8) {
 /* IQ4_NL and the codebook quants: random block bytes with a sane scale, the
  * shadow comes from the CPU dequantizer. */
 static bool wtype_is_dequant(uint32_t wtype) {
-    return wtype == 20u || wtype == 17u || wtype == 18u || wtype == 21u || wtype == 22u || wtype == 23u;
+    return wtype == 20u || wtype == 17u || wtype == 18u || wtype == 21u || wtype == 22u || wtype == 23u ||
+           wtype == 13u || wtype == 14u;
 }
 
 static uint64_t arena_dequant(arena_t *a, uint32_t wtype, uint64_t rows, uint64_t cols, double **shadow, float scale) {
     uint64_t row_bytes = 0;
     require_ok(ds4_quant_row_bytes(wtype, cols, &row_bytes), "quant row bytes");
-    const uint64_t block_bytes = wtype == 20u ? 18u : wtype == 17u ? 74u : wtype == 22u ? 82u : wtype == 18u ? 98u : wtype == 23u ? 136u : 110u;
+    const uint64_t block_bytes = wtype == 20u ? 18u : wtype == 17u ? 74u : wtype == 22u ? 82u : wtype == 18u ? 98u :
+                                 wtype == 23u ? 136u : wtype == 13u ? 176u : wtype == 14u ? 210u : 110u;
+    /* Q6_K keeps its f16 scale last; Q5_K has a second f16 (dmin) after d */
+    const uint64_t d_at = wtype == 14u ? 208u : 0u;
     const uint64_t off = arena_alloc(a, rows * row_bytes);
     uint8_t *w = a->base + off;
     float *deq = malloc(cols * sizeof(float));
@@ -1721,7 +1725,11 @@ static uint64_t arena_dequant(arena_t *a, uint32_t wtype, uint64_t rows, uint64_
     for (uint64_t i = 0; i < rows * row_bytes; i++) w[i] = (uint8_t)(frand() * 128.0f + 128.0f);
     for (uint64_t b = 0; b < rows * row_bytes / block_bytes; b++) {
         const uint16_t dh = f32_to_f16(scale * (0.5f + 0.5f * fabsf(frand())));
-        memcpy(w + b * block_bytes, &dh, 2);
+        memcpy(w + b * block_bytes + d_at, &dh, 2);
+        if (wtype == 13u) {
+            const uint16_t mh = f32_to_f16(scale * 0.5f * fabsf(frand()));
+            memcpy(w + b * block_bytes + 2, &mh, 2);
+        }
     }
     for (uint64_t r = 0; r < rows; r++) {
         require_ok(ds4_dequant_row(wtype, w + r * row_bytes, deq, cols), "cpu dequant");
@@ -2818,7 +2826,7 @@ static void test_q4k_ordered_exact(arena_t *a, uint32_t T, uint32_t F, bool shar
 /* Q2-pack tiers (iq2_xxs gate/up + q2_K down) on the routed tiles: the
  * simdgroup tiles are the reference; the tensor-op levels are bounded
  * against them and against a double-precision exact reference. */
-static void test_moe_mm_tiles_iq2(arena_t *a) {
+static void test_moe_mm_tiles_iq2(arena_t *a, uint32_t gate_type, uint32_t down_type) {
     const uint32_t T = 641, E = 256, F = 256, NE = 4, slots = 2, n_out = 3, list_cap = T + 7, guard = 16;
     const uint64_t mid_n = (uint64_t)T * n_out * F, part_n = (uint64_t)T * n_out * E;
     const char *env_names[] = {"DS4_QWEN4_MOE_MID_TILES", "DS4_QWEN4_MOE_DOWN_TILES"};
@@ -2831,9 +2839,10 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
     }
     setenv("DS4_QWEN4_MOE_MM_NAX", "0", 1);   /* simdgroup reference */
     double *gate_shadow, *up_shadow, *down_shadow;
-    const uint64_t gate_off = arena_tier(a, 16u, (uint64_t)NE * F, E, &gate_shadow);
-    const uint64_t up_off = arena_tier(a, 16u, (uint64_t)NE * F, E, &up_shadow);
-    const uint64_t down_off = arena_tier(a, 10u, (uint64_t)NE * E, F, &down_shadow);
+    const uint64_t gate_off = arena_tier(a, gate_type, (uint64_t)NE * F, E, &gate_shadow);
+    const uint64_t up_off = arena_tier(a, gate_type, (uint64_t)NE * F, E, &up_shadow);
+    const uint64_t down_off = arena_tier(a, down_type, (uint64_t)NE * E, F, &down_shadow);
+    printf("  MoE tiles gate/up type %u, down type %u\n", gate_type, down_type);
     float *x = rand_vec((uint64_t)T * E, 2.0f);
     int32_t *sel = malloc((uint64_t)T * slots * sizeof(int32_t));
     require_ok(sel != NULL, "Q2 tile selection allocation");
@@ -2880,7 +2889,7 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
                    ds4_gpu_tensor_fill_f32(gpart, sentinel, part_n + guard), "Q2 tile sentinels");
         char name[96];
         const bool have_nax = ds4_gpu_qwen4_moe_mm_mid_tensor(gmid, gx, glists, gcounts, a->base, a->size, gate_off, up_off,
-                                                             16u, NE, T, slots, n_out, E, F, list_cap);
+                                                             gate_type, NE, T, slots, n_out, E, F, list_cap);
         if (!have_nax && nax != 0) { printf("  Q2 tiles nax=%u: unavailable, skipped\n", nax); continue; }
         require_ok(have_nax, "Q2 tile mid dispatch");
         float *got_mid = download(gmid, mid_n + guard);
@@ -2901,6 +2910,8 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
             esum += d;
         }
         printf("  Q2 tiles nax=%u mid vs exact: max=%.3e mean=%.3e\n", nax, eworst, esum / (double)mid_n);
+        /* half staging: about 1e-3 of the largest output */
+        require_ok(eworst <= 1e-2 * scale && esum / (double)mid_n <= 1e-3 * scale, "MoE tile mid near the exact product");
         if (ref_mid) {
             snprintf(name, sizeof(name), "Q2 tile mid nax=%u within 2e-3 of simdgroup", nax);
             require_ok(worst <= 2e-3 * scale, name);
@@ -2908,7 +2919,7 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
         } else { ref_mid = got_mid; got_mid = NULL; }
         free(got_mid);
         require_ok(ds4_gpu_qwen4_moe_mm_down_tensor(gpart, gmid, glists, gcounts, a->base, a->size, down_off,
-                                                    10u, NE, T, slots, n_out, F, E, list_cap), "Q2 tile down dispatch");
+                                                    down_type, NE, T, slots, n_out, F, E, list_cap), "Q2 tile down dispatch");
         float *got_part = download(gpart, part_n + guard);
         for (uint64_t i = part_n; i < part_n + guard; i++) require_ok(got_part[i] == sentinel, "Q2 tile down tail guard");
         worst = 0.0; scale = 0.0;
@@ -2925,6 +2936,7 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
             esum += d;
         }
         printf("  Q2 tiles nax=%u down vs exact: max=%.3e mean=%.3e\n", nax, eworst, esum / (double)part_n);
+        require_ok(eworst <= 1e-2 * scale && esum / (double)part_n <= 1e-3 * scale, "MoE tile down near the exact product");
         if (ref_part) {
             snprintf(name, sizeof(name), "Q2 tile down nax=%u within 2e-3 of simdgroup", nax);
             require_ok(worst <= 2e-3 * scale, name);
@@ -5240,7 +5252,9 @@ int main(void) {
     test_q4k_ordered_exact(&arena, 2, 641, true);
     test_moe_mm_tiles_exact(&arena, 8u);
     test_moe_mm_tiles_exact(&arena, 39u);
-    test_moe_mm_tiles_iq2(&arena);
+    test_moe_mm_tiles_iq2(&arena, 16u, 10u);
+    test_moe_mm_tiles_iq2(&arena, 13u, 14u);   /* unsloth Qwen4-35B: Q5_K gate/up, Q6_K down */
+    test_moe_mm_tiles_iq2(&arena, 12u, 13u);   /* Q4_K gate/up, Q5_K down */
     printf("dense mm\n");
 #ifdef DS4_ROCM_BUILD
     test_dense_half_suite(&arena);

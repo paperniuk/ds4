@@ -53777,7 +53777,7 @@ int ds4_gpu_qwen4_moe_build_lists_tensor(
 /* Expert types the tiled GEMMs can stage: qwen4_mm_stage16 in qwen4.metal. */
 static bool qwen4_moe_mm_type_ok(uint32_t type) {
     return type == 8u || type == 39u || type == 12u || type == 10u || type == 16u || type == 2u || type == 30u ||
-           type == 42u || type == DS4_METAL_TENSOR_IQ4_NL || type == DS4_METAL_TENSOR_IQ2_XS || type == DS4_METAL_TENSOR_IQ2_S ||
+           type == 13u || type == 14u || type == 42u || type == DS4_METAL_TENSOR_IQ4_NL || type == DS4_METAL_TENSOR_IQ2_XS || type == DS4_METAL_TENSOR_IQ2_S ||
            type == DS4_METAL_TENSOR_IQ3_XXS || type == DS4_METAL_TENSOR_IQ3_S || type == DS4_METAL_TENSOR_IQ4_XS;
 }
 

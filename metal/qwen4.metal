@@ -5176,11 +5176,13 @@ kernel void kernel_qwen4_moe_build_lists(
     }
 }
 
-/* The types that only have the 16-weight dequantizers of quants.metal:
- * IQ4_NL, IQ4_XS and the codebook quants. */
+/* The types that only have 16-weight dequantizers: IQ4_NL, IQ4_XS and the
+ * codebook quants (quants.metal), Q5_K and Q6_K (moe.metal, unsloth's
+ * Qwen4-35B experts). */
 #ifdef DS4Q_QUANTS
 static inline bool qwen4_mm_deq16_has(uint type) {
-    return type == 20 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    return type == 20 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 ||
+           type == 13 || type == 14;
 }
 
 /* quarters q0 and q0 + 1 (q0 even) of 32-wide block b */
@@ -5193,6 +5195,8 @@ static inline void qwen4_mm_deq16(device const char *row, uint b, uint q0, uint 
     case 21: ds4q_dequantize_iq3_s((device const block_iq3_s *)row + sb, il, w); break;
     case 22: ds4q_dequantize_iq2_s((device const block_iq2_s *)row + sb, il, w); break;
     case 23: ds4q_dequantize_iq4_xs((device const block_iq4_xs *)row + sb, il, w); break;
+    case 13: dequantize_q5_K((device const block_q5_K *)row + sb, il, w); break;
+    case 14: dequantize_q6_K((device const block_q6_K *)row + sb, il, w); break;
     default: ds4q_dequantize_iq4_nl((device const block_iq4_nl *)row + b, (short)(q0 / 2), w); break;
     }
 }

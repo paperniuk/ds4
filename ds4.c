@@ -2994,13 +2994,15 @@ static uint8_t *g_qwen_mtp_reserve;       /* the reservation's base, while held 
 static uint64_t g_qwen_mtp_reserve_bytes;
 
 static void *model_mtp_sidecar_reserve(bool metal_mapping, uint64_t file_size) {
-    const char *path = getenv("DS4_QWEN_MTP_GGUF");
+    /* Address space only: a Qwen model may append an MTP block, the draft
+     * head, the DFlash2 drafter or requantized hc weights right after the
+     * file, inside the one Metal buffer. Other models release it at once. */
     const long page = sysconf(_SC_PAGESIZE);
-    if (!metal_mapping || !path || !*path || g_qwen_ngram_sidecar_opening || g_qwen_mtp_reserve || page <= 0)
+    if (!metal_mapping || g_qwen_ngram_sidecar_opening || g_qwen_mtp_reserve || page <= 0)
         return NULL;
     const uint64_t bytes = align_up(file_size, (uint64_t)page) + DS4_QWEN_MTP_RESERVE;
     void *hold = mmap(NULL, (size_t)bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (hold == MAP_FAILED) ds4_die_errno("cannot reserve MTP address space", path);
+    if (hold == MAP_FAILED) ds4_die_errno("cannot reserve model address space", "Qwen tail");
     g_qwen_mtp_reserve = hold;
     g_qwen_mtp_reserve_bytes = bytes;
     return hold;
@@ -3101,6 +3103,8 @@ static void model_parse_directory(ds4_model *m) {
  * tail, so map back only the encoder, using the same open file. */
 static bool model_open_qwen_vision(ds4_model *vision, const ds4_model *m) {
     if (m->fd < 0 || !m->ngram_tensor) return false;
+    /* a DS4_QWEN_NGRAM_GGUF table lives in its own file: no encoder follows */
+    if (m->ngram_tensor < m->tensors || m->ngram_tensor >= m->tensors + m->n_tensors) return false;
     const uint64_t end = m->ngram_file_offset + m->ngram_tensor->bytes;
     const uint64_t offset = align_up(end, m->alignment);
     if (offset >= m->file_size) return false;
@@ -3816,6 +3820,70 @@ static void model_qwen_hc_q8_in_place(ds4_model *m, bool metal_mapping) {
 
 #include "ds4_qwen4_dflash_load.h"
 
+/* The hc kernels read BF16, F16, F32 or Q8_0. Some GGUFs (unsloth's
+ * Qwen4-35B) store the MTP layer's hc projections as Q5_K and the like,
+ * which are smaller than their Q8_0 copy, so it cannot go over the original
+ * bytes: dequantize each row once and write the Q8_0 copy into the address
+ * space after the file. The tensors are a few MiB. */
+static bool tensor_type_is_mixed_quant(uint32_t type);
+
+static bool qwen4_hc_needs_q8_copy(const ds4_tensor *t) {
+    static const char *const names[] = {
+        "hc_attn_up.weight", "hc_attn_down_inject.weight", "hc_ffn_up.weight", "hc_ffn_down_inject.weight",
+        "hc_attn_down.weight", "hc_ffn_down.weight", "nextn.hc_head_up.weight", "nextn.hc_head_down.weight",
+    };
+    if (!tensor_type_is_mixed_quant(t->type) || t->ndim != 2 || t->dim[0] % 32u) return false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const size_t n = strlen(names[i]);
+        if (t->name.len > n && !memcmp(t->name.ptr + t->name.len - n, names[i], n)) return true;
+    }
+    return false;
+}
+
+static uint64_t model_map_qwen_hc_q8(ds4_model *m, uint8_t *at, uint64_t room) {
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    uint64_t used = 0, count = 0;
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        ds4_tensor *t = &m->tensors[i];
+        if (!qwen4_hc_needs_q8_copy(t)) continue;
+        const uint64_t cols = t->dim[0], rows = t->dim[1];
+        const uint64_t bytes = rows * (cols / 32u) * 34u;
+        const uint64_t len = align_up(bytes, page);
+        uint64_t row_bytes = 0;
+        if (used + len > room || !ds4_quant_row_bytes(t->type, cols, &row_bytes) || row_bytes * rows != t->bytes)
+            ds4_die("cannot requantize a Qwen hc weight to Q8_0");
+        uint8_t *dst = at + used;
+        if (mmap(dst, (size_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+            ds4_die_errno("cannot map a requantized hc weight", "Qwen tail");
+        float *f = xmalloc((size_t)cols * sizeof(float));
+        uint16_t *b = xmalloc((size_t)cols * sizeof(uint16_t));
+        const uint8_t *src = (const uint8_t *)m->map + t->abs_offset;
+        for (uint64_t r = 0; r < rows; r++) {
+            if (!ds4_dequant_row(t->type, src + r * row_bytes, f, cols))
+                ds4_die("cannot dequantize a Qwen hc weight");
+            for (uint64_t c = 0; c < cols; c++) {
+                uint32_t bits;
+                memcpy(&bits, &f[c], sizeof(bits));
+                b[c] = (uint16_t)((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+            }
+            const qwen4_hc_q8_ctx ctx = { .src = b, .dst = dst + r * (cols / 32u) * 34u, .row_len = cols };
+            qwen4_hc_q8_rows((void *)&ctx, 0, 1);
+        }
+        free(f);
+        free(b);
+        if (mprotect(dst, (size_t)len, PROT_READ)) ds4_die_errno("cannot protect a requantized hc weight", "Qwen tail");
+        t->type = DS4_TENSOR_Q8_0;
+        t->bytes = bytes;
+        t->abs_offset = (uint64_t)(dst - (uint8_t *)m->map);
+        t->rel_offset = t->abs_offset - m->tensor_data_pos;
+        used += len;
+        count++;
+    }
+    if (count) fprintf(stderr, "ds4: Qwen hc projections requantized to Q8_0: %" PRIu64 " tensors\n", count);
+    return used;
+}
+
+
 static void model_attach_qwen_mtp_sidecar(ds4_model *m) {
     const char *path = getenv("DS4_QWEN_MTP_GGUF");
     ds4_str arch = {0};
@@ -3825,12 +3893,21 @@ static void model_attach_qwen_mtp_sidecar(ds4_model *m) {
     uint8_t *const hold_end = g_qwen_mtp_reserve + g_qwen_mtp_reserve_bytes;
     g_qwen_mtp_reserve = NULL;
     if (!model_get_string(m, "general.architecture", &arch) || !ds4_streq(arch, "qwen4exp") ||
-        (model_get_u32(m, "qwen4exp.nextn_predict_layers", &nextn) && nextn) ||
         !model_get_u32(m, "qwen4exp.block_count", &n_layer)) {
-        if (munmap(target, (size_t)(hold_end - target))) ds4_die_errno("cannot release the MTP reservation", path);
+        if (munmap(target, (size_t)(hold_end - target))) ds4_die_errno("cannot release the reservation", "Qwen tail");
         return;
     }
     const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (!path || !*path || (model_get_u32(m, "qwen4exp.nextn_predict_layers", &nextn) && nextn)) {
+        /* the file has its own MTP block (or runs without one) */
+        uint64_t tail = model_map_qwen_hc_q8(m, target, (uint64_t)(hold_end - target));
+        tail += model_map_qwen_draft_head(m, target + tail, (uint64_t)(hold_end - target) - tail);
+        tail += model_map_qwen_dflash(m, target + tail, (uint64_t)(hold_end - target) - tail);
+        if (target + tail < hold_end && munmap(target + tail, (size_t)(hold_end - target - tail)))
+            ds4_die_errno("cannot release the reservation", "Qwen tail");
+        if (tail) m->size = (uint64_t)(target - m->map) + tail;
+        return;
+    }
 
     ds4_model *s = &g_qwen_mtp_sidecar;
     g_qwen_ngram_sidecar_opening = true;
@@ -3855,7 +3932,8 @@ static void model_attach_qwen_mtp_sidecar(ds4_model *m) {
     if (len > (uint64_t)(hold_end - target)) ds4_die("the DS4_QWEN_MTP_GGUF block is larger than its reservation");
     if (mmap(target, (size_t)len, PROT_READ, MAP_SHARED | MAP_FIXED, s->fd, (off_t)lo) == MAP_FAILED)
         ds4_die_errno("cannot map the MTP block", path);
-    uint64_t head_len = model_map_qwen_draft_head(m, target + len, (uint64_t)(hold_end - target) - len);
+    uint64_t head_len = model_map_qwen_hc_q8(m, target + len, (uint64_t)(hold_end - target) - len);
+    head_len += model_map_qwen_draft_head(m, target + len + head_len, (uint64_t)(hold_end - target) - len - head_len);
     head_len += model_map_qwen_dflash(m, target + len + head_len, (uint64_t)(hold_end - target) - len - head_len);
     if (target + len + head_len < hold_end &&
         munmap(target + len + head_len, (size_t)(hold_end - target - len - head_len)))
@@ -61341,6 +61419,7 @@ static bool qwen4_expert_type_is_grid(uint32_t type) {
 
 static bool qwen4_expert_type_has_mm(uint32_t type) {
     return type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q4_K ||
+           type == DS4_TENSOR_Q5_K || type == DS4_TENSOR_Q6_K ||
            type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS || type == DS4_TENSOR_Q2_0 ||
            type == DS4_TENSOR_IQ4_NL || qwen4_expert_type_is_grid(type);
 }
@@ -61348,7 +61427,8 @@ static bool qwen4_expert_type_has_mm(uint32_t type) {
 static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_MXFP4 || t->type == DS4_TENSOR_Q4_0 ||
                  t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_F32 ||
-                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS ||
+                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q5_K || t->type == DS4_TENSOR_Q6_K ||
+                   t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS ||
                    qwen4_expert_type_is_grid(t->type)) && (t->dim[0] % 256u) == 0) ||
                  (t->type == DS4_TENSOR_Q2_0 && (t->dim[0] % 64u) == 0) ||
                  (t->type == DS4_TENSOR_IQ4_NL && (t->dim[0] % 32u) == 0));
@@ -61412,7 +61492,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         if (!qwen4_graph_expert_ok(l->ffn_gate_exps) || !qwen4_graph_expert_ok(l->ffn_up_exps) ||
             !qwen4_graph_expert_ok(l->ffn_down_exps) || l->ffn_up_exps->type != l->ffn_gate_exps->type) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported routed expert type in layer %u "
-                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq4_nl, q2_0, f16, f32; "
+                    "(q8_0, mxfp4, q4_K, q5_K, q6_K, q2_K, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq4_nl, q2_0, f16, f32; "
                     "gate and up must match)\n", il);
             return false;
         }

@@ -59,6 +59,13 @@ usage: dstar <command> [options]
   chat hy4 --dfly2       enable DFly2 and use greedy decoding
   serve hy4 --ane        offload Hy4 prompt projections to the Neural Engine
   chat hy4 --ane         offload Hy4 prompt projections to the Neural Engine
+  pull qwen4             download Qwen4-35B-A3B (unsloth UD-Q4_K_M, 36 GB:
+                         24 GB model + 12 GB n-gram table read from the SSD,
+                         and the 0.9 GB vision encoder) into ./gguf, unless
+                         the Hugging Face cache already holds it
+  serve qwen4            serve Qwen4-35B-A3B with its MTP layer and vision,
+                         262k context by default (--no-mtp, --no-vision)
+  chat qwen4             chat with Qwen4-35B-A3B
   serve [options]        start the server on http://$HOST:$PORT/v1
       --ctx N            context: 131k, 262k (default), 400k, 524k or a number
       --quant q2|iq3|iq3s|coder
@@ -164,7 +171,16 @@ pick_quant() {
 }
 
 ensure_binaries() {
-    if [ -x "$HERE/ds4-server" ] && [ -x "$HERE/ds4" ]; then return; fi
+    if [ -x "$HERE/ds4-server" ] && [ -x "$HERE/ds4" ]; then
+        # The package has no Makefile. A source checkout rebuilds when its
+        # sources are newer than the binaries, as after a git pull: an old
+        # ds4-server does not know the newer models and options.
+        [ -f "$HERE/Makefile" ] || return 0
+        make -q -C "$HERE" ds4 ds4-server >/dev/null 2>&1 && return 0
+        echo "dstar: the sources changed since the last build, rebuilding ds4" >&2
+        make -C "$HERE" ds4 ds4-server >&2
+        return
+    fi
     [ -f "$HERE/Makefile" ] || die "ds4-server is missing next to this script"
     echo "dstar: building ds4 (first run only)" >&2
     make -C "$HERE" ds4 ds4-server >&2
@@ -234,11 +250,86 @@ pull_hy4() {
     echo "Done. Start the server with: dstar serve hy4"
 }
 
+# Qwen4-35B-A3B: unsloth's UD-Q4_K_M GGUF (two shards, the second is the
+# IQ4_NL n-gram table read from the SSD) and its BF16 vision encoder, from
+# the Hugging Face cache when it holds them, else from ./gguf where
+# `dstar pull qwen4` puts them. The MTP layer is inside the model.
+Q4_REPO=unsloth/Qwen4-35B-A3B-GGUF
+Q4_PART=Qwen4-35B-A3B-UD-Q4_K_M
+Q4_VISION=mmproj-BF16.gguf
+
+qwen4_model_path() {
+    local hub root dir
+    hub=${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}
+    root=$hub/models--${Q4_REPO%%/*}--${Q4_REPO#*/}
+    for dir in "$HERE/gguf/Qwen4-35B-A3B" \
+               "$root/snapshots/$(cat "$root/refs/main" 2>/dev/null)/UD-Q4_K_M"; do
+        if [ -r "$dir/$Q4_PART-00001-of-00002.gguf" ] && [ -r "$dir/$Q4_PART-00002-of-00002.gguf" ]; then
+            echo "$(cd "$dir" && pwd)/$Q4_PART-00001-of-00002.gguf"
+            return
+        fi
+    done
+    die "Qwen4-35B-A3B is not on disk; download it with: dstar pull qwen4"
+}
+
+# the encoder sits next to the shards (./gguf) or one level up (the cache)
+qwen4_vision_path() {
+    local dir=${1%/*}
+    if [ -r "$dir/$Q4_VISION" ]; then echo "$dir/$Q4_VISION"; return; fi
+    if [ -r "${dir%/*}/$Q4_VISION" ]; then echo "${dir%/*}/$Q4_VISION"; return; fi
+}
+
+is_qwen4_35b() {
+    case ${1##*/} in Qwen4-35B-A3B*-00001-of-00002.gguf) return 0 ;; esac
+    return 1
+}
+
+pull_qwen4() {
+    local dir=$HERE/gguf/Qwen4-35B-A3B need_gb=0 free_gb model
+    model=$( (qwen4_model_path) 2>/dev/null) || model=""
+    if [ -n "$model" ] && [ "${model%/*}" != "$dir" ]; then
+        if [ -z "$(qwen4_vision_path "$model")" ]; then
+            fetch "$Q4_REPO" "$Q4_VISION" "$dir/$Q4_VISION"
+        fi
+        echo "Done (the model is in the Hugging Face cache). Start the server with: dstar serve qwen4"
+        return
+    fi
+    mkdir -p "$dir"
+    [ -f "$dir/$Q4_PART-00001-of-00002.gguf" ] || need_gb=$(( need_gb + 24 ))
+    [ -f "$dir/$Q4_PART-00002-of-00002.gguf" ] || need_gb=$(( need_gb + 12 ))
+    [ -f "$dir/$Q4_VISION" ] || need_gb=$(( need_gb + 1 ))
+    free_gb=$(df -g "$dir" | awk 'NR == 2 { print $4 }')
+    [ "$free_gb" -ge "$need_gb" ] || die "the download needs about $need_gb GB, $dir has $free_gb GB free"
+    fetch "$Q4_REPO" "UD-Q4_K_M/$Q4_PART-00001-of-00002.gguf" "$dir/$Q4_PART-00001-of-00002.gguf"
+    fetch "$Q4_REPO" "UD-Q4_K_M/$Q4_PART-00002-of-00002.gguf" "$dir/$Q4_PART-00002-of-00002.gguf"
+    fetch "$Q4_REPO" "$Q4_VISION" "$dir/$Q4_VISION"
+    echo "Done. Start the server with: dstar serve qwen4"
+}
+
+# Qwen4-35B reads its n-grams from the second shard.
+qwen4_ngram_env() {
+    DS4_QWEN_NGRAM_GGUF=${1%-00001-of-00002.gguf}-00002-of-00002.gguf
+    [ -r "$DS4_QWEN_NGRAM_GGUF" ] || die "the n-gram shard is missing: $DS4_QWEN_NGRAM_GGUF"
+    export DS4_QWEN_NGRAM_GGUF
+}
+
+# The MTP layer and the vision encoder, one ds4 argument per line.
+qwen4_args() {
+    local model=$1 mtp=$2 vision=$3 v
+    if [ "$mtp" = 1 ]; then echo --mtp; fi
+    if [ "$vision" = 1 ]; then
+        v=$(qwen4_vision_path "$model")
+        if [ -n "$v" ]; then printf '%s\n' --vision "$v"
+        else echo "dstar: no vision encoder next to the model (run: dstar pull qwen4)" >&2; fi
+    fi
+}
+
 cmd_pull() {
     local vision=1 dflash=0
     case ${1:-} in
         ""|--*) ;;
         hy4|hy4-flash|hy4-maya-xs) pull_hy4; return ;;
+        qwen4|qwen4-35b|qwen4-35b-a3b) pull_qwen4; return ;;
         *) other_models "$@" ;;
     esac
     while [ $# -gt 0 ]; do
@@ -343,6 +434,10 @@ model_path() {
             hy4_model_path
             return
             ;;
+        qwen4|qwen4-35b|qwen4-35b-a3b)
+            qwen4_model_path
+            return
+            ;;
     esac
     if [ -f "$1" ] && [ "${1%.gguf}" != "$1" ]; then
         echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -411,6 +506,7 @@ serve_other() {
     esac
     if [ "$dry" = 1 ]; then
         if [ "${DS4_ANE:-0}" = 1 ]; then echo "export DS4_ANE=1"; fi
+        if [ -n "${DS4_QWEN_NGRAM_GGUF:-}" ]; then echo "export DS4_QWEN_NGRAM_GGUF=$DS4_QWEN_NGRAM_GGUF"; fi
         echo "cd $HERE && caffeinate -i ./ds4-server $*"
         return
     fi
@@ -452,6 +548,17 @@ cmd_serve() {
         local draft
         draft=$(hy4_draft_path "$model") || exit 1
         set -- --mtp-model "$draft" "$@"
+    fi
+    if [ -n "$model" ] && is_qwen4_35b "$model"; then
+        local extra
+        qwen4_ngram_env "$model"
+        extra=$(qwen4_args "$model" "$mtp" "$vision") || exit 1
+        # unquoted on purpose: one argument per line, paths without spaces
+        local IFS=$'\n'
+        set -- $extra --kv-disk-dir "$HOME/.ds4/server-kv-qwen4" --kv-disk-space-mb 8192 "$@"
+        unset IFS
+        serve_other "$model" "${ctx:-262144}" "$dry" "$@"
+        return
     fi
     if [ -n "$model" ]; then serve_other "$model" "$ctx" "$dry" "$@"; return; fi
     pick_quant
@@ -579,6 +686,14 @@ cmd_chat() {
         local draft
         draft=$(hy4_draft_path "$model") || exit 1
         set -- --mtp-model "$draft" --temp 0 "$@"
+    fi
+    if [ -n "$model" ] && is_qwen4_35b "$model"; then
+        local extra
+        qwen4_ngram_env "$model"
+        extra=$(qwen4_args "$model" 1 1) || exit 1
+        local IFS=$'\n'
+        set -- $extra "$@"
+        unset IFS
     fi
     if [ -n "$model" ]; then
         ensure_binaries

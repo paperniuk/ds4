@@ -3679,6 +3679,12 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         ds4_gpu_tensor *mixed, const ds4_gpu_tensor *xn, const ds4_gpu_tensor *lo,
         const void *model_map, uint64_t model_size, uint64_t up_offset,
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank);
+#ifdef __APPLE__
+int ds4_gpu_qwen4_hc_gate_mix_35b_tensor(
+        ds4_gpu_tensor *mixed, const ds4_gpu_tensor *xn, const ds4_gpu_tensor *lo,
+        const void *model_map, uint64_t model_size, uint64_t up_offset,
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank);
+#endif
 /* DFlash2 capture: the mean of each row's hc streams (bf16-rounded) into
  * row dst_row + t, columns [dst_col, dst_col + n_embd) of dst. */
 /* snap_tok value that makes a Qwen snapshot buffer a tape of every row but the last */

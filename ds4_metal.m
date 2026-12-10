@@ -52027,6 +52027,7 @@ enum {
     QWEN4_K_HC_GATE_MIX_Q8_ROWS,
     QWEN4_K_HC_GATE_MIX_Q8_ROWS_NT2,
     QWEN4_K_HC_GATE_MIX_Q8_ROWS_NT3,
+    QWEN4_K_HC_GATE_MIX_Q8_35B,
     QWEN4_K_MOE_MID_IQ2_XS,
     QWEN4_K_MOE_MID_IQ2_S,
     QWEN4_K_MOE_MID_IQ3_XXS,
@@ -52250,6 +52251,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_q8_rows",
     "kernel_qwen4_hc_gate_mix_q8_rows_nt2",
     "kernel_qwen4_hc_gate_mix_q8_rows_nt3",
+    "kernel_qwen4_hc_gate_mix_q8_35b",
     "kernel_qwen4_moe_mid_iq2_xs",
     "kernel_qwen4_moe_mid_iq2_s",
     "kernel_qwen4_moe_mid_iq3_xxs",
@@ -52749,10 +52751,11 @@ int ds4_gpu_qwen4_hc_norm_tensor(
                           MTLSizeMake(reuse ? n_hc : n_hc * DS4_QWEN4_HC_CHUNKS + pf_tgs, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
 }
 
-int ds4_gpu_qwen4_hc_gate_mix_tensor(
+static int qwen4_hc_gate_mix_tensor(
         ds4_gpu_tensor *mixed, const ds4_gpu_tensor *xn, const ds4_gpu_tensor *lo,
         const void *model_map, uint64_t model_size, uint64_t up_offset,
-        uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank) {
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank,
+        bool allow_35b_mix) {
     const uint64_t dim = (uint64_t)n_embd * n_hc;
     const uint64_t wrow = qwen4_hc_row_bytes(weight_type, n_rank);
     struct { uint32_t n_tokens, n_embd, n_hc, n_rank; } args = { n_tokens, n_embd, n_hc, n_rank };
@@ -52763,6 +52766,11 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         !qwen4_bind_weight(&b[2], model_map, model_size, up_offset, dim * wrow, "hc up") ||
         !qwen4_bind_tensor(&b[3], mixed, (uint64_t)n_tokens * n_embd * sizeof(float), "hc mixed")) {
         return 0;
+    }
+    if (allow_35b_mix && weight_type == 8u && n_tokens >= 4u && n_tokens <= 8u &&
+        n_embd == 2048u && n_rank == 256u && ds4_gpu_env_bool("DS4_QWEN4_NO_35B_HC_MIX") <= 0) {
+        return qwen4_dispatch(QWEN4_K_HC_GATE_MIX_Q8_35B, &args, sizeof(args), b, 4,
+                              MTLSizeMake(n_embd / 16u, 1, 1), MTLSizeMake(256, 1, 1), 0);
     }
     const bool pair = n_tokens == 2u && getenv("DS4_QWEN4_NO_HC_PAIR") == NULL;
     /* Register-prefetched F16 rows (same lane order and rounding, pinned
@@ -52811,6 +52819,22 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 4,
                           MTLSizeMake((n_embd + nsg - 1u) / nsg, pair ? 1u : n_tokens, 1), MTLSizeMake(nsg * 32u, 1, 1),
                           (pair || reuse) ? (NSUInteger)n_rank * 2u * sizeof(float) : 0u);
+}
+
+int ds4_gpu_qwen4_hc_gate_mix_tensor(
+        ds4_gpu_tensor *mixed, const ds4_gpu_tensor *xn, const ds4_gpu_tensor *lo,
+        const void *model_map, uint64_t model_size, uint64_t up_offset,
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank) {
+    return qwen4_hc_gate_mix_tensor(mixed, xn, lo, model_map, model_size, up_offset,
+                                    weight_type, n_tokens, n_embd, n_hc, n_rank, false);
+}
+
+int ds4_gpu_qwen4_hc_gate_mix_35b_tensor(
+        ds4_gpu_tensor *mixed, const ds4_gpu_tensor *xn, const ds4_gpu_tensor *lo,
+        const void *model_map, uint64_t model_size, uint64_t up_offset,
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank) {
+    return qwen4_hc_gate_mix_tensor(mixed, xn, lo, model_map, model_size, up_offset,
+                                    weight_type, n_tokens, n_embd, n_hc, n_rank, true);
 }
 
 int ds4_gpu_qwen4_hc_combine_tensor(

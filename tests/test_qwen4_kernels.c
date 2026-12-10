@@ -632,6 +632,15 @@ static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t 
     check_tensor(name, ginj, part, (uint64_t)T * hc * CH * hc, 2e-5);
     snprintf(name, sizeof(name), "hc E=%u rank=%u T=%u %s: mixed", E, rank, T, tname);
     check_tensor(name, gmixed, mixed, (uint64_t)T * E, 2e-5);
+#ifdef __APPLE__
+    if (E == 2048u && rank == 256u && up_type == 8u && T >= 4u && T <= 8u) {
+        require_ok(ds4_gpu_tensor_fill_f32(gmixed, 0.0f, (uint64_t)T * E), "clear hc mix output");
+        require_ok(ds4_gpu_qwen4_hc_gate_mix_35b_tensor(gmixed, gxn, glo, a->base, a->size, up_off,
+                                                      up_type, T, E, hc, rank), "35B hc gate mix");
+        snprintf(name, sizeof(name), "35B hc E=%u rank=%u T=%u %s: mixed", E, rank, T, tname);
+        check_tensor(name, gmixed, mixed, (uint64_t)T * E, 2e-5);
+    }
+#endif
     snprintf(name, sizeof(name), "hc E=%u rank=%u T=%u %s: combine", E, rank, T, tname);
     check_tensor(name, gR, R2, (uint64_t)T * dim, 2e-5);
     ds4_gpu_tensor_free(gblk); ds4_gpu_tensor_free(gmixed); ds4_gpu_tensor_free(ginj);
@@ -4296,6 +4305,8 @@ static int bench_gdn_scan2(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_g
 /* QWEN4_COLD_BENCH=1: decode matvecs cycling through ~160 MB of weight
  * copies, more than the system level cache holds, so every dispatch streams
  * its weights from DRAM as in the model.  Reports effective GB/s. */
+enum { COLD_HC_DECODE = 1, COLD_HC_VERIFY_LEGACY, COLD_HC_VERIFY_35B };
+
 typedef struct {
     arena_t *a;
     uint64_t off0, stride;
@@ -4307,8 +4318,13 @@ typedef struct {
 static int bench_cold_fn(void *ud) {
     cold_ctx *c = ud;
     const uint64_t off = c->off0 + (uint64_t)(c->i++ % c->copies) * c->stride;
-    if (c->mix) return ds4_gpu_qwen4_hc_gate_mix_tensor(c->y, c->x, c->lo, c->a->base, c->a->size, off, c->type,
-                                                        1, 2560, 4, 320);
+#ifdef __APPLE__
+    if (c->mix == COLD_HC_VERIFY_35B)
+        return ds4_gpu_qwen4_hc_gate_mix_35b_tensor(c->y, c->x, c->lo, c->a->base, c->a->size, off,
+                                                   c->type, 8u, c->out_dim / 4u, 4u, c->in_dim);
+#endif
+    if (c->mix) return ds4_gpu_qwen4_hc_gate_mix_tensor(c->y, c->x, c->lo, c->a->base, c->a->size, off,
+                       c->type, c->mix == COLD_HC_DECODE ? 1u : 8u, c->out_dim / 4u, 4u, c->in_dim);
     if (getenv("QWEN4_COLD_KQ"))   /* the eight-row mixed-quant batch product */
         return ds4_gpu_qwen4_batch_mm_kq_tensor(c->y, c->x, c->a->base, c->a->size, off, c->type, c->in_dim, c->out_dim);
     const char *nt = getenv("QWEN4_COLD_NT");
@@ -4321,7 +4337,11 @@ static void bench_cold(arena_t *a) {
     static const struct { const char *name; uint32_t type, in_dim, out_dim; double bpw; int mix; } cases[] = {
         { "bf16 hc down 10240->320", 30u, 10240, 320, 16.0, 0 },
         { "bf16 router 2560->512", 30u, 2560, 512, 16.0, 0 },
-        { "bf16 hc_gate_mix 320->4x2560", 30u, 320, 10240, 16.0, 1 },
+        { "bf16 hc_gate_mix 320->4x2560", 30u, 320, 10240, 16.0, COLD_HC_DECODE },
+#ifdef __APPLE__
+        { "35B q8 hc_gate_mix T=8 legacy", 8u, 256, 8192, 8.5, COLD_HC_VERIFY_LEGACY },
+        { "35B q8 hc_gate_mix T=8 default", 8u, 256, 8192, 8.5, COLD_HC_VERIFY_35B },
+#endif
         { "q3_K 2560->10240", 11u, 2560, 10240, 3.4375, 0 },
         { "iq4_xs 2560->10240", 23u, 2560, 10240, 4.25, 0 },
         { "iq4_xs 6144->2560", 23u, 6144, 2560, 4.25, 0 },
@@ -4346,7 +4366,7 @@ static void bench_cold(arena_t *a) {
     cold_ctx c = { .a = a, .off0 = off0 };
     c.x = upload(NULL, 4ull * 3 * 10240);
     c.y = upload(NULL, 8ull * 49152);   /* eight rows of the widest case (QWEN4_COLD_KQ) */
-    c.lo = upload(NULL, 320);
+    c.lo = upload(NULL, 8u * 320u);
     for (uint32_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
         const uint64_t bytes = (uint64_t)((double)cases[k].in_dim * cases[k].out_dim * cases[k].bpw / 8.0);
         c.stride = (bytes + 16383u) & ~16383ull;
@@ -5288,6 +5308,8 @@ int main(void) {
 #ifdef __APPLE__
     const char *q8_rows_only = getenv("DS4_TEST_QWEN4_Q8_ROWS_ONLY");
     const bool run_q8_rows = q8_rows_only && strcmp(q8_rows_only, "1") == 0;
+    const char *hc_35b_only = getenv("DS4_TEST_QWEN4_35B_HC_ONLY");
+    const bool run_hc_35b = hc_35b_only && strcmp(hc_35b_only, "1") == 0;
     const char *grouped_only = getenv("DS4_TEST_QWEN4_MOE_GROUPED_ONLY");
     const bool run_grouped = grouped_only && strcmp(grouped_only, "1") == 0;
 #endif
@@ -5296,6 +5318,7 @@ int main(void) {
                             run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 3072u) << 20;  /* both test sets */
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
+    if (run_hc_35b) arena.size = 32ull << 20;
     if (run_grouped) arena.size = 512ull << 20;
 #endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -5307,6 +5330,12 @@ int main(void) {
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
 
 #ifdef __APPLE__
+    if (run_hc_35b) {
+        for (uint32_t T = 4; T <= 8; T++) test_hc(&arena, 2048, 256, T, 8u);
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        return 0;
+    }
     if (run_grouped) {
         test_moe_grouped_all(&arena);
         ds4_gpu_cleanup();
@@ -5458,6 +5487,9 @@ int main(void) {
     test_hc(&arena, 64, 8, 1, 8u);
     test_hc(&arena, 64, 8, 3, 8u);
     for (uint32_t T = 1; T <= 5; T++) test_hc(&arena, 2560, 320, T, 30u);
+#ifdef __APPLE__
+    for (uint32_t T = 4; T <= 8; T++) test_hc(&arena, 2048, 256, T, 8u);
+#endif
     printf("gated delta net\n");
     test_gdn(&arena, 16, 48, 128, 5);
     test_gdn(&arena, 16, 48, 128, 40);

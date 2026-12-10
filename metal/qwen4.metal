@@ -449,6 +449,70 @@ QWEN4_HC_MIX_Q8_ROWS_INSTANCE("kernel_qwen4_hc_gate_mix_q8_rows", 1)
 QWEN4_HC_MIX_Q8_ROWS_INSTANCE("kernel_qwen4_hc_gate_mix_q8_rows_nt2", 2)
 QWEN4_HC_MIX_Q8_ROWS_INSTANCE("kernel_qwen4_hc_gate_mix_q8_rows_nt3", 3)
 
+/* 35B Q8_0 up projection: each group covers 16 features across four streams.
+ * A simdgroup multiplies eight weight rows by all eight token columns, keeping
+ * the four fragments of a Q8_0 block in registers and applying its scale to
+ * the block dot. The coalesced weight loads are independent of token count. */
+kernel void kernel_qwen4_hc_gate_mix_q8_35b(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char  *w_up,
+        device float       *mixed,
+        uint tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint nb = 8, rank = 32 * nb, tile = 16, stride = 36;
+    const uint d0 = tg * tile, E = args.n_embd;
+    threadgroup float act[nb][8][stride];
+    threadgroup float gate[4][8][tile];
+
+    /* One simdgroup reads a contiguous low-rank block per token. Permute K
+     * so each lane's eight adjacent weight bytes feed four 8x8 products. */
+    const uint k = ((lane & 7u) >> 1) * 8u + (lane >> 3) * 2u + (lane & 1u);
+    for (uint b = 0; b < nb; b++) {
+        act[b][sg][k] = sg < args.n_tokens ? qwen4_silu(lo[sg * rank + b * 32u + lane] * 0.25f) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* The two elements of a lane's 8x8 matrix fragment are [mr][mc:mc+2]. */
+    const uint mr = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
+    const uint mc = ((lane >> 1) & 4u) | ((lane & 1u) << 1);
+    const uint stream = sg >> 1, offset = (sg & 1u) * 8u;
+    device const char *w = w_up + (stream * E + d0 + offset + mr) * (nb * 34u);
+    float2 sum = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        device const char *blk = w + b * 34u;
+        const float scale = (float)*(device const half *)blk;
+        const packed_ushort4 codes = *(device const packed_ushort4 *)(blk + 2u + mc * 4u);
+        simdgroup_float8x8 dot = make_filled_simdgroup_matrix<float, 8>(0.0f);
+#pragma clang loop unroll(full)
+        for (uint step = 0; step < 4; step++) {
+            const char2 q = as_type<char2>(codes[step]);
+            simdgroup_float8x8 a, x;
+            a.thread_elements()[0] = (float)q.x;
+            a.thread_elements()[1] = (float)q.y;
+            simdgroup_load(x, &act[b][0][step * 8u], stride, 0, true);
+            simdgroup_multiply_accumulate(dot, a, x, dot);
+        }
+        sum = fma(scale, float2(dot.thread_elements()[0], dot.thread_elements()[1]), sum);
+    }
+    simdgroup_float8x8 g;
+    g.thread_elements()[0] = qwen4_sigmoid(sum.x);
+    g.thread_elements()[1] = qwen4_sigmoid(sum.y);
+    simdgroup_store(g, &gate[stream][0][offset], tile, 0, true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tok = tid / tile, d = tid % tile;
+    if (tok < args.n_tokens) {
+        device const float *x = xn + tok * 4u * E + d0 + d;
+        float m = 0.0f;
+        for (uint s = 0; s < 4; s++) m += gate[s][tok][d] * x[s * E];
+        mixed[tok * E + d0 + d] = m * 0.25f;
+    }
+}
+
 /* F16 gate/mix with eight terms loaded ahead per lane round. The generic,
  * prefetched and reuse kernels all pin acc += (x*w)*sigmoid(x) without FMA;
  * loading ahead only overlaps memory reads with the sigmoid chain. */

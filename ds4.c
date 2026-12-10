@@ -62177,6 +62177,12 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
                ds4_gpu_qwen4_hc_mix_rows_tensor(g->mixed, g->hc_u, g->xn, T, DS4_N_EMBD, DS4_N_HC);
     }
+#ifdef DS4_HAS_QWEN4_METAL
+    if (T >= 4u && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+        return ok && ds4_gpu_qwen4_hc_gate_mix_35b_tensor(g->mixed, g->xn, g->lo, m->map, m->size,
+                    up->abs_offset, up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
+    }
+#endif
     if (T == 3u && g->verify_rows_exact) {
         /* Split the 3-row gate/mix into the exact 2-row pair kernel plus the
          * 1-row generic kernel, so every row matches its T <= 2 rounding. */

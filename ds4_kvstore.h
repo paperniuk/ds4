@@ -74,6 +74,7 @@ typedef struct {
     ds4_kvstore_entry *entry;
     int len;
     int cap;
+    struct ds4_kvstore_writer *writer;
     const char *log_name;
     void *log_ud;
     void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg);
@@ -115,7 +116,12 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       const char *log_name,
                       void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                       void *log_ud);
+/* The caller serializes cache operations. The writer can call log
+ * concurrently. Flush waits for queued writes and close also joins the writer. */
+void ds4_kvstore_flush(ds4_kvstore *kc);
 void ds4_kvstore_close(ds4_kvstore *kc);
+/* Cancel a pending write for path and remove any published file. */
+int ds4_kvstore_discard(ds4_kvstore *kc, const char *path);
 void ds4_kvstore_clear(ds4_kvstore *kc);
 void ds4_kvstore_entry_free(ds4_kvstore_entry *e);
 
@@ -160,6 +166,7 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size);
 
+/* True means stored, queued, or already present (including a pending write). */
 bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         ds4_engine *engine,
                                         ds4_session *session,

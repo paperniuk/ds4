@@ -1,6 +1,7 @@
 /* Exercise private session bookkeeping without loading a model. The GPU build
  * also runs speculative rollback through the real pooled-indexer kernel. */
 #include "../ds4.c"
+#include "../ds4_kvstore.h"
 #include <assert.h>
 
 static void test_vision_prefix(void) {
@@ -229,6 +230,212 @@ static void test_payload_tokens(void) {
     fclose(fp);
 }
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t caller;
+    int sync_writes;
+    int async_writes;
+    int failures;
+    bool block;
+} test_kv_writer_log;
+
+static void test_kv_log(void *ud, ds4_kvstore_log_type type, const char *msg) {
+    (void)type;
+    test_kv_writer_log *log = ud;
+    if (strstr(msg, "kv cache store failed")) {
+        pthread_mutex_lock(&log->mu);
+        log->failures++;
+        pthread_mutex_unlock(&log->mu);
+    }
+    if (!strstr(msg, "kv cache stored")) return;
+    assert(strstr(msg, "capture="));
+    pthread_mutex_lock(&log->mu);
+    if (pthread_equal(pthread_self(), log->caller)) {
+        log->sync_writes++;
+    } else {
+        log->async_writes++;
+        pthread_cond_signal(&log->cv);
+        while (log->block) pthread_cond_wait(&log->cv, &log->mu);
+    }
+    pthread_mutex_unlock(&log->mu);
+}
+
+static bool test_kv_trailer_size(void *ud, const char *text, uint64_t *bytes) {
+    (void)ud;
+    (void)text;
+    *bytes = 4;
+    return true;
+}
+
+static bool test_kv_trailer_write(void *ud, FILE *fp, const char *text, uint64_t *bytes) {
+    (void)text;
+    *bytes = fwrite(ud, 1, 4, fp);
+    return *bytes == 4;
+}
+
+static bool test_kv_store(ds4_kvstore *kc, ds4_session *s, const char *text,
+                          const ds4_kvstore_trailer_hooks *hooks) {
+    char err[160] = {0};
+    return ds4_kvstore_store_live_prefix_text(kc, s->engine, s, &s->checkpoint,
+                                             s->checkpoint.len, "cold", text,
+                                             0, NULL, hooks, err, sizeof(err));
+}
+
+static char *test_kv_path(ds4_kvstore *kc, const char *text) {
+    char sha[41];
+    ds4_kvstore_sha1_bytes_hex(text, strlen(text), sha);
+    return ds4_kvstore_path_for_sha(kc, sha);
+}
+
+static void test_kv_compare_files(const char *sync_path, const char *async_path) {
+    FILE *a = fopen(sync_path, "rb");
+    FILE *b = fopen(async_path, "rb");
+    assert(a && b);
+    for (size_t i = 0;; i++) {
+        const int x = fgetc(a);
+        const int y = fgetc(b);
+        /* Creation and last-use timestamps can cross a second boundary. */
+        if (i < 24 || i >= 40 || x == EOF || y == EOF) assert(x == y);
+        if (x == EOF) break;
+    }
+    assert(!ferror(a) && !ferror(b));
+    fclose(a);
+    fclose(b);
+}
+
+static void test_kvstore_writes(ds4_session *s) {
+    char sync_dir[] = "/tmp/ds4-kv-sync-test.XXXXXX";
+    char async_dir[] = "/tmp/ds4-kv-async-test.XXXXXX";
+    assert(mkdtemp(sync_dir) && mkdtemp(async_dir));
+    const char *env = getenv("DS4_KV_ASYNC_MAX_MB");
+    char *saved_env = env ? strdup(env) : NULL;
+    assert(!env || saved_env);
+    ds4_kvstore_options opt = ds4_kvstore_default_options();
+    opt.min_tokens = 1;
+    test_kv_writer_log log = {
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+        .caller = pthread_self(),
+    };
+    char trailer[] = {'a', 0, 'b', 'c'};
+    const ds4_kvstore_trailer_hooks hooks = {
+        .ud = trailer,
+        .ext_flag = DS4_KVSTORE_EXT_TOOL_MAP,
+        .serialized_size = test_kv_trailer_size,
+        .write = test_kv_trailer_write,
+    };
+    const char *text = "checkpoint prefix";
+    const int model_id = ds4_engine_model_id(s->engine);
+    const int quant_bits = ds4_engine_routed_quant_bits(s->engine);
+    assert(ds4_kvstore_quant_bits_supported(quant_bits));
+
+    ds4_kvstore sync, async;
+    assert(setenv("DS4_KV_ASYNC_MAX_MB", "0", 1) == 0);
+    assert(ds4_kvstore_open(&sync, sync_dir, 1, true, opt, "test", test_kv_log, &log));
+    assert(test_kv_store(&sync, s, text, &hooks));
+    assert(log.sync_writes == 1);
+    char *sync_path = test_kv_path(&sync, text);
+    assert(access(sync_path, F_OK) == 0);
+    ds4_kvstore_close(&sync);
+
+    assert(setenv("DS4_KV_ASYNC_MAX_MB", "1", 1) == 0);
+    log.block = true;
+    assert(ds4_kvstore_open(&async, async_dir, 2, true, opt, "test", test_kv_log, &log));
+    assert(test_kv_store(&async, s, "writer gate", NULL));
+    pthread_mutex_lock(&log.mu);
+    while (log.async_writes == 0) pthread_cond_wait(&log.cv, &log.mu);
+    pthread_mutex_unlock(&log.mu);
+
+    uint64_t file_bytes = 0;
+    assert(ds4_kvstore_file_size_fits(&async, strlen(text), ds4_session_payload_bytes(s),
+                                     sizeof(trailer), &file_bytes, NULL));
+    const uint64_t almost_budget = async.budget_bytes * 100 / 101 -
+                                   DS4_KVSTORE_FIXED_HEADER - 4;
+    assert(ds4_kvstore_file_size_fits(&async, 0, almost_budget, 0, NULL, NULL));
+    assert(test_kv_store(&async, s, text, &hooks));
+    assert(ds4_kvstore_find_text_prefix(&async, text, model_id, quant_bits, s->ctx_size) < 0);
+    assert(!ds4_kvstore_file_size_fits(&async, 0, almost_budget, 0, NULL, NULL));
+    char *gate_path = test_kv_path(&async, "writer gate");
+    ds4_kvstore_evict(&async, NULL, async.budget_bytes - file_bytes, NULL);
+    assert(access(gate_path, F_OK) == -1 && errno == ENOENT);
+
+    /* The queued bytes must stay independent of subsequent live mutations. */
+    const float old = s->cpu_cache.layer[0].raw_kv[0];
+    s->cpu_cache.layer[0].raw_kv[0] = 0;
+    trailer[0] = 'z';
+    assert(test_kv_store(&async, s, text, &hooks));
+    assert(test_kv_store(&async, s, "discarded prefix", NULL));
+    char *discard_path = test_kv_path(&async, "discarded prefix");
+    assert(ds4_kvstore_discard(&async, discard_path) == 0);
+
+    /* Both files fit on disk, but their combined snapshots exceed 1 MiB. */
+    const size_t large_len = 600 * 1024;
+    char *large_text = malloc(large_len + 1);
+    assert(large_text);
+    memset(large_text, 'a', large_len);
+    large_text[large_len] = '\0';
+    char *large_async_path = test_kv_path(&async, large_text);
+    assert(test_kv_store(&async, s, large_text, NULL));
+    assert(access(large_async_path, F_OK) == -1 && errno == ENOENT);
+    large_text[0] = 'b';
+    char *large_sync_path = test_kv_path(&async, large_text);
+    assert(test_kv_store(&async, s, large_text, NULL));
+    assert(access(large_sync_path, F_OK) == 0);
+    free(large_text);
+
+    pthread_mutex_lock(&log.mu);
+    log.block = false;
+    pthread_cond_signal(&log.cv);
+    pthread_mutex_unlock(&log.mu);
+    ds4_kvstore_flush(&async);
+    assert(log.async_writes == 3 && log.sync_writes == 2);
+    assert(access(discard_path, F_OK) == -1 && errno == ENOENT);
+    const char *prompt = "checkpoint prefix and suffix";
+    assert(ds4_kvstore_find_text_prefix(&async, prompt, model_id, quant_bits, s->ctx_size) >= 0);
+    char *async_path = test_kv_path(&async, text);
+    test_kv_compare_files(sync_path, async_path);
+    const int tokens = s->checkpoint.len;
+    assert(ds4_kvstore_try_load_text(&async, s->engine, s, prompt, NULL, NULL, NULL, false) ==
+           tokens);
+    assert(s->cpu_cache.layer[0].raw_kv[0] == old);
+
+    /* A compatible published entry should still get a refreshed trailer. */
+    assert(test_kv_store(&async, s, text, &hooks));
+    FILE *fp = fopen(async_path, "rb");
+    assert(fp && fseeko(fp, -(off_t)sizeof(trailer), SEEK_END) == 0);
+    char rewritten[sizeof(trailer)];
+    assert(fread(rewritten, 1, sizeof(rewritten), fp) == sizeof(rewritten));
+    assert(memcmp(rewritten, trailer, sizeof(trailer)) == 0);
+    fclose(fp);
+
+    char *failed_path = test_kv_path(&async, "failed publish");
+    assert(mkdir(failed_path, 0700) == 0);
+    assert(test_kv_store(&async, s, "failed publish", NULL));
+    assert(test_kv_store(&async, s, "close drain", NULL));
+    char *close_path = test_kv_path(&async, "close drain");
+    ds4_kvstore_close(&async);
+    assert(log.async_writes == 4 && log.failures == 1 && access(close_path, F_OK) == 0);
+    pthread_cond_destroy(&log.cv);
+    pthread_mutex_destroy(&log.mu);
+    assert(unlink(sync_path) == 0 && unlink(async_path) == 0 && unlink(close_path) == 0);
+    assert(unlink(large_sync_path) == 0 && unlink(large_async_path) == 0);
+    assert(rmdir(failed_path) == 0);
+    /* The empty directory check also catches a leaked temp after rename failure. */
+    assert(rmdir(sync_dir) == 0 && rmdir(async_dir) == 0);
+    free(sync_path);
+    free(async_path);
+    free(gate_path);
+    free(discard_path);
+    free(large_sync_path);
+    free(large_async_path);
+    free(failed_path);
+    free(close_path);
+    assert((saved_env ? setenv("DS4_KV_ASYNC_MAX_MB", saved_env, 1) :
+                        unsetenv("DS4_KV_ASYNC_MAX_MB")) == 0);
+    free(saved_env);
+}
+
 static void test_snapshot_bytes(void) {
     const ds4_shape saved_shape = g_ds4_shape;
     const uint32_t saved_ratio = g_ds4_compress_ratios[0];
@@ -237,7 +444,9 @@ static void test_snapshot_bytes(void) {
     g_ds4_shape.n_head_dim = 4;
     g_ds4_shape.n_vocab = 8;
     g_ds4_compress_ratios[0] = 0;
+    ds4_tensor quant = {.type = DS4_TENSOR_Q4_K};
     ds4_engine e = {.backend = DS4_BACKEND_CPU};
+    e.weights.layer[0].ffn_gate_exps = &quant;
     ds4_session *s = calloc(1, sizeof(*s));
     assert(s);
     s->engine = &e;
@@ -277,6 +486,7 @@ static void test_snapshot_bytes(void) {
         fclose(fp);
     }
     ds4_session_snapshot_free(&snapshot);
+    test_kvstore_writes(s);
     ds4_session_free(s);
     g_ds4_shape = saved_shape;
     g_ds4_compress_ratios[0] = saved_ratio;

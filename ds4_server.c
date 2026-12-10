@@ -11574,12 +11574,16 @@ static void kv_cache_restore_suppressed_continued(kv_disk_cache *kc,
 static int kv_cache_slot_continued_target(server *s, server_slot *slot,
                                           int live_tokens) {
     if (!s || !slot) return 0;
-    kv_disk_cache view = s->kv;
-    view.continued_last_store_tokens = slot->continued_last_store_tokens;
+    kv_disk_cache view = {
+        .enabled = s->kv.enabled,
+        .opt = s->kv.opt,
+        .continued_last_store_tokens = slot->continued_last_store_tokens,
+    };
     return kv_cache_continued_store_target(&view, live_tokens);
 }
 
 static void kv_cache_slot_note_store(server_slot *slot, int tokens) {
+    /* Queued captures count toward the continued checkpoint schedule. */
     if (slot && tokens > slot->continued_last_store_tokens) {
         slot->continued_last_store_tokens = tokens;
     }
@@ -11606,7 +11610,7 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
                                                 const char *path) {
     if (!s || !slot || !path) return;
     pthread_mutex_lock(&s->kv_mu);
-    if (unlink(path) == 0) {
+    if (ds4_kvstore_discard(&s->kv, path) == 0) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: kv cache discarded reason=prefill-failed file=%s",
                    path);
@@ -16586,6 +16590,8 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                    i, tokens->len);
+        /* Let budget eviction consider completed writes before each final store. */
+        ds4_kvstore_flush(&s.kv);
         kv_cache_store_current(&s, slot, "shutdown");
     }
     server_close_resources(&s);

@@ -62005,16 +62005,13 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
          * rows both buffers hold, computed and ignored.  Past sixteen rows
          * the second half is a second product on views of both. */
         const uint32_t first = n_tok <= 8u ? 8u : 16u;
-        /* Qwen4-35B prefetches the next weight block (M1 Max: 12.3 -> 11.7
-         * ms per 8-row forward); Flash-Next keeps the in-place loads. */
-        const bool prefetch = DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
         rc = ds4_gpu_qwen4_batch_mm_q8_tensor(out, x, m->map, m->size, w->abs_offset, first,
-                                              (uint32_t)in_dim, (uint32_t)out_dim, prefetch);
+                                              (uint32_t)in_dim, (uint32_t)out_dim);
         if (rc && n_tok > 16u) {
             ds4_gpu_tensor *x2 = ds4_gpu_tensor_view(x, 16u * in_dim * sizeof(float), 16u * in_dim * sizeof(float));
             ds4_gpu_tensor *o2 = ds4_gpu_tensor_view(out, 16u * out_dim * sizeof(float), 16u * out_dim * sizeof(float));
             rc = x2 && o2 && ds4_gpu_qwen4_batch_mm_q8_tensor(o2, x2, m->map, m->size, w->abs_offset, 16u,
-                                                              (uint32_t)in_dim, (uint32_t)out_dim, false);
+                                                              (uint32_t)in_dim, (uint32_t)out_dim);
             ds4_gpu_tensor_free(o2);
             ds4_gpu_tensor_free(x2);
         }

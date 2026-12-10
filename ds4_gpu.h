@@ -472,7 +472,7 @@ int ds4_gpu_qwen4_q8_narrow8_tensor(
 int ds4_gpu_qwen4_batch_mm_q8_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,
-        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool prefetch);
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
 int ds4_gpu_qwen4_batch_mm_kq_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,

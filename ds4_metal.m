@@ -51985,7 +51985,8 @@ enum {
     QWEN4_K_DENSE_MM_REDUCE,
     QWEN4_K_BATCH_MM_Q8_T1,
     QWEN4_K_BATCH_MM_Q8_T2,
-    QWEN4_K_BATCH_MM_Q8_T1P,
+    QWEN4_K_BATCH_MM_Q8_D1,
+    QWEN4_K_BATCH_MM_Q8_D2,
     QWEN4_K_Q8_NARROW8_R2S2,
     QWEN4_K_Q8_NARROW8_R2S8,
     QWEN4_K_BATCH_MM_KQ_11,
@@ -52209,7 +52210,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_dense_mm_reduce",
     "kernel_qwen4_batch_mm_q8_t1",
     "kernel_qwen4_batch_mm_q8_t2",
-    "kernel_qwen4_batch_mm_q8_t1p",
+    "kernel_qwen4_batch_mm_q8_d1",
+    "kernel_qwen4_batch_mm_q8_d2",
     "kernel_qwen4_q8_narrow8_r2_s2",
     "kernel_qwen4_q8_narrow8_r2_s8",
     "kernel_qwen4_batch_mm_kq_11",
@@ -55863,7 +55865,7 @@ int ds4_gpu_qwen4_dense_mm_tensor(
 int ds4_gpu_qwen4_batch_mm_q8_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,
-        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool prefetch) {
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
     if ((n_tokens != 8u && n_tokens != 16u) || (in_dim % 32u) != 0 || (out_rows % 32u) != 0 || in_dim == 0) return 0;
     const uint32_t row_bytes = (in_dim / 32u) * 34u;
     const uint32_t nk = in_dim / 32u;
@@ -55883,8 +55885,11 @@ int ds4_gpu_qwen4_batch_mm_q8_tensor(
         return 0;
     }
     const MTLSize grid = MTLSizeMake((out_rows + 127u) / 128u, 1, n_split);
-    const int kernel = n_tokens == 16u ? QWEN4_K_BATCH_MM_Q8_T2 :
-                       prefetch ? QWEN4_K_BATCH_MM_Q8_T1P : QWEN4_K_BATCH_MM_Q8_T1;
+    /* Fragments built from the weight bytes in registers; the staged kernel
+     * (same results) stays for A/B. */
+    const bool staged = getenv("DS4_QWEN4_BATCH_MM_STAGED") != NULL;
+    const int kernel = n_tokens == 16u ? (staged ? QWEN4_K_BATCH_MM_Q8_T2 : QWEN4_K_BATCH_MM_Q8_D2)
+                                       : (staged ? QWEN4_K_BATCH_MM_Q8_T1 : QWEN4_K_BATCH_MM_Q8_D1);
     if (n_split <= 1u) {
         return qwen4_dispatch(kernel, &args, sizeof(args), b, 3, grid, MTLSizeMake(128, 1, 1), 0);
     }

@@ -357,8 +357,12 @@ static void test_kvstore_writes(ds4_session *s) {
     assert(ds4_kvstore_find_text_prefix(&async, text, model_id, quant_bits, s->ctx_size) < 0);
     assert(!ds4_kvstore_file_size_fits(&async, 0, almost_budget, 0, NULL, NULL));
     char *gate_path = test_kv_path(&async, "writer gate");
+    assert(ds4_kvstore_find_text_prefix(&async, "writer gate and more", model_id, quant_bits,
+                                        s->ctx_size) >= 0);
     ds4_kvstore_evict(&async, NULL, async.budget_bytes - file_bytes, NULL);
-    assert(access(gate_path, F_OK) == -1 && errno == ENOENT);
+    /* The writer deletes an evicted file in queue order; lookups skip it at once. */
+    assert(ds4_kvstore_find_text_prefix(&async, "writer gate and more", model_id, quant_bits,
+                                        s->ctx_size) < 0);
 
     /* The queued bytes must stay independent of subsequent live mutations. */
     const float old = s->cpu_cache.layer[0].raw_kv[0];
@@ -390,6 +394,7 @@ static void test_kvstore_writes(ds4_session *s) {
     pthread_mutex_unlock(&log.mu);
     ds4_kvstore_flush(&async);
     assert(log.async_writes == 3 && log.sync_writes == 2);
+    assert(access(gate_path, F_OK) == -1 && errno == ENOENT);
     assert(access(discard_path, F_OK) == -1 && errno == ENOENT);
     const char *prompt = "checkpoint prefix and suffix";
     assert(ds4_kvstore_find_text_prefix(&async, prompt, model_id, quant_bits, s->ctx_size) >= 0);

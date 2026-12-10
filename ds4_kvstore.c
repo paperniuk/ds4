@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#include <sys/resource.h>
+#endif
 #include "ds4_kvstore.h"
 
 /* Shared disk KV checkpoint file support.
@@ -75,8 +78,10 @@ typedef struct kv_write {
     uint64_t bytes;
     size_t capacity;
     double capture_ms;
+    double prep_ms;      /* text, lookup and eviction before the capture */
     bool published;
     bool discard;
+    bool unlink_only;    /* an evicted file to delete, not a file to write */
 } kv_write;
 
 struct ds4_kvstore_writer {
@@ -94,6 +99,7 @@ struct ds4_kvstore_writer {
 };
 
 static void *kv_writer_main(void *arg);
+static bool kv_writer_unlinking(const struct ds4_kvstore_writer *w, const char *path);
 
 static void kv_die(const char *msg) {
     fprintf(stderr, "ds4-kvstore: %s\n", msg);
@@ -522,6 +528,22 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
     closedir(d);
 }
 
+/* Drops the entries of files the writer is about to delete; the caller
+ * holds the writer's lock. */
+static void kv_cache_drop_unlinking(ds4_kvstore *kc) {
+    const struct ds4_kvstore_writer *w = kc->writer;
+    if (!w || !w->head) return;
+    int n = 0;
+    for (int i = 0; i < kc->len; i++) {
+        if (kv_writer_unlinking(w, kc->entry[i].path)) {
+            ds4_kvstore_entry_free(&kc->entry[i]);
+            continue;
+        }
+        kc->entry[n++] = kc->entry[i];
+    }
+    kc->len = n;
+}
+
 bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
     FILE *fp = fopen(path, "r+b");
     if (!fp) return false;
@@ -598,6 +620,20 @@ double ds4_kvstore_entry_eviction_score(
     return score;
 }
 
+/* Queues the deletion of an evicted file; the caller holds the lock. */
+static bool kv_writer_queue_unlink(struct ds4_kvstore_writer *w, const char *path) {
+    if (!w || w->stop) return false;
+    kv_write *job = calloc(1, sizeof(*job));
+    if (!job) return false;
+    job->path = kv_xstrdup(path);
+    job->unlink_only = true;
+    if (w->tail) w->tail->next = job;
+    else w->head = job;
+    w->tail = job;
+    pthread_cond_signal(&w->cv);
+    return true;
+}
+
 static bool kv_cache_evict_locked(ds4_kvstore *kc, const ds4_tokens *live,
                                   uint64_t extra_bytes,
                                   const ds4_kvstore_eviction_context *incoming,
@@ -605,6 +641,7 @@ static bool kv_cache_evict_locked(ds4_kvstore *kc, const ds4_tokens *live,
     const uint64_t pending = kc->writer ? kc->writer->pending_bytes : 0;
     if (pending > kc->budget_bytes || extra_bytes > kc->budget_bytes - pending) return false;
     kv_cache_refresh(kc);
+    kv_cache_drop_unlinking(kc);
     const uint64_t now = (uint64_t)time(NULL);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
@@ -627,7 +664,10 @@ static bool kv_cache_evict_locked(ds4_kvstore *kc, const ds4_tokens *live,
         }
         if (victim < 0) break;
         ds4_kvstore_entry e = kc->entry[victim];
-        int rc = unlink(e.path);
+        /* The writer deletes it in queue order, ahead of the writes queued
+         * after this; unlinking a large file here took up to 350 ms while a
+         * write was in flight. */
+        int rc = kv_writer_queue_unlink(kc->writer, e.path) ? 0 : unlink(e.path);
         if (rc == 0 || errno == ENOENT) total -= e.file_size;
         if (rc == 0) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -762,8 +802,14 @@ void ds4_kvstore_close(ds4_kvstore *kc) {
 
 static kv_write *kv_writer_find(struct ds4_kvstore_writer *w, const char *path) {
     for (kv_write *job = w->head; job; job = job->next)
-        if (!job->published && !strcmp(job->path, path)) return job;
+        if (!job->published && !job->unlink_only && !strcmp(job->path, path)) return job;
     return NULL;
+}
+
+static bool kv_writer_unlinking(const struct ds4_kvstore_writer *w, const char *path) {
+    for (const kv_write *job = w->head; job; job = job->next)
+        if (job->unlink_only && !strcmp(job->path, path)) return true;
+    return false;
 }
 
 int ds4_kvstore_discard(ds4_kvstore *kc, const char *path) {
@@ -1201,9 +1247,9 @@ static bool kv_write_file(ds4_kvstore *kc, kv_write *job,
     const double save_ms = (kv_now_sec() - save_t0) * 1000.0;
     if (ok) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms capture=%.1f ms",
+                "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms prep=%.1f ms capture=%.1f ms",
                 kv_log_name(kc), job->tokens, job->trimmed, job->reason, job->key,
-                (double)final_bytes / (1024.0 * 1024.0), save_ms, job->capture_ms);
+                (double)final_bytes / (1024.0 * 1024.0), save_ms, job->prep_ms, job->capture_ms);
     } else {
         unlink(job->tmp);
         if (discarded) return false;
@@ -1229,15 +1275,28 @@ static bool kv_write_file(ds4_kvstore *kc, kv_write *job,
 static void *kv_writer_main(void *arg) {
     ds4_kvstore *kc = arg;
     struct ds4_kvstore_writer *w = kc->writer;
+#ifdef __APPLE__
+    /* The model reads its n-gram rows from the same disk on every token: a
+     * checkpoint written at full speed queued those reads behind it and held
+     * the first token of a reply back by up to half a second.  Throttled
+     * writes yield to them. */
+    if (setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) != 0)
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE, "%s: kv cache writer keeps the default disk priority: %s",
+                kv_log_name(kc), strerror(errno));
+#endif
     pthread_mutex_lock(&w->mu);
     for (;;) {
         while (!w->head && !w->stop) pthread_cond_wait(&w->cv, &w->mu);
         kv_write *job = w->head;
         if (!job) break;
         const bool discard = job->discard;
+        const bool unlink_only = job->unlink_only;
         pthread_mutex_unlock(&w->mu);
 
-        const bool published = !discard && kv_write_file(kc, job, NULL, NULL, 0);
+        if (unlink_only && unlink(job->path) != 0 && errno != ENOENT)
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE, "%s: kv cache failed to delete %s: %s",
+                    kv_log_name(kc), job->path, strerror(errno));
+        const bool published = !discard && !unlink_only && kv_write_file(kc, job, NULL, NULL, 0);
         free(job->data);
 
         pthread_mutex_lock(&w->mu);
@@ -1315,6 +1374,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     if (!kc->enabled) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
     if (!reason) reason = "unknown";
+    const double prep_t0 = kv_now_sec();
     const int original_len = tokens->len;
 
     ds4_tokens store_tokens = {0};
@@ -1368,16 +1428,18 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     const uint32_t ctx_size = (uint32_t)ds4_session_ctx(session);
 
     struct ds4_kvstore_writer *w = kc->writer;
-    bool pending = false;
+    bool pending = false, unlinking = false;
     if (w) {
         pthread_mutex_lock(&w->mu);
         pending = kv_writer_find(w, path) != NULL;
+        unlinking = kv_writer_unlinking(w, path);
         pthread_mutex_unlock(&w->mu);
     }
     /* The first pending snapshot wins. It already owns its trailer, so a
-     * duplicate can skip both the capture and the on-disk trailer rewrite. */
-    if (pending || kv_cache_existing_compatible(kc, path, sha, text, text_len,
-                                                 model_id, quant_bits, (int)ctx_size)) {
+     * duplicate can skip both the capture and the on-disk trailer rewrite.
+     * A file queued for deletion is written again after the deletion. */
+    if (pending || (!unlinking && kv_cache_existing_compatible(kc, path, sha, text, text_len,
+                                                               model_id, quant_bits, (int)ctx_size))) {
         if (!pending) kv_cache_rewrite_trailer(kc, path, text, hooks);
         free(text);
         free(path);
@@ -1465,6 +1527,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .tokens = store_tokens.len,
         .trimmed = original_len - store_tokens.len,
         .bytes = est_file_bytes,
+        .prep_ms = (kv_now_sec() - prep_t0) * 1000.0,
     };
     kv_capture capture = {
         .session = session,
@@ -1531,6 +1594,11 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
     kv_cache_refresh(kc);
+    if (kc->writer) {
+        pthread_mutex_lock(&kc->writer->mu);
+        kv_cache_drop_unlinking(kc);
+        pthread_mutex_unlock(&kc->writer->mu);
+    }
     int best = -1;
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];

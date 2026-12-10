@@ -5102,6 +5102,43 @@ static void test_batch_mm_q8(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_
     ds4_gpu_tensor_free(gmv); ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gx);
 }
 
+/* Narrow verify product (Qwen4-35B: GDN alpha/beta, HC down, shared expert
+ * gate/up) at T rows against the CPU dequantizer and the per-row matvec.
+ * x holds eight rows; the extra rows are garbage the kernel must not store. */
+static void test_q8_narrow8(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_t T) {
+    double *sh;
+    const uint64_t off = arena_q8_0(a, rows, in_dim, &sh, 0.05f);
+    float *x = rand_vec(8ull * in_dim, 1.0f);
+    double *ref = malloc((uint64_t)T * rows * sizeof(double));
+    for (uint32_t t = 0; t < T; t++)
+        for (uint32_t r = 0; r < rows; r++) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < in_dim; k++) acc += sh[(uint64_t)r * in_dim + k] * x[(uint64_t)t * in_dim + k];
+            ref[(uint64_t)t * rows + r] = acc;
+        }
+    ds4_gpu_tensor *gx = upload(x, 8ull * in_dim);
+    float *sentinel = malloc(8ull * rows * sizeof(float));
+    for (uint64_t i = 0; i < 8ull * rows; i++) sentinel[i] = 1234.5f;
+    ds4_gpu_tensor *gout = upload(sentinel, 8ull * rows), *gmv = upload(NULL, (uint64_t)T * rows);
+    require_ok(ds4_gpu_qwen4_q8_narrow8_tensor(gout, gx, a->base, a->size, off, T, in_dim, rows), "narrow q8");
+    require_ok(ds4_gpu_qwen4_matmul_q8_0_tensor(gmv, a->base, a->size, off, in_dim, rows, gx, T), "narrow q8 matvec");
+    char name[96];
+    snprintf(name, sizeof(name), "narrow q8 %ux%u T=%u", rows, in_dim, T);
+    check_tensor(name, gout, ref, (uint64_t)T * rows, 3e-5);
+    float *am = download(gout, 8ull * rows), *bm = download(gmv, (uint64_t)T * rows);
+    double worst = 0.0, scale = 0.0;
+    for (uint64_t i = 0; i < (uint64_t)T * rows; i++) {
+        const double d = fabs((double)am[i] - (double)bm[i]);
+        if (d > worst) worst = d;
+        if (fabs((double)bm[i]) > scale) scale = fabs((double)bm[i]);
+    }
+    require_ok(worst <= 2e-6 * scale + 1e-6, "narrow q8 within rounding of the matvec");
+    for (uint64_t i = (uint64_t)T * rows; i < 8ull * rows; i++)
+        require_ok(am[i] == 1234.5f, "narrow q8 leaves rows past T untouched");
+    free(bm); free(am); free(sentinel); free(ref); free(x); free(sh);
+    ds4_gpu_tensor_free(gmv); ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gx);
+}
+
 /* Mixed-quant batch product at up to eight rows against the CPU dequantizer
  * and the per-row matvec.  Random block bytes with small f16 scales. */
 static void test_batch_mm_kq(arena_t *a, uint32_t wtype, uint32_t in_dim, uint32_t rows, uint32_t T) {
@@ -5514,6 +5551,11 @@ int main(void) {
 #endif
 #ifdef __APPLE__
     test_batch_mm_q8(&arena, 2560, 128, 8);
+    {
+        static const uint32_t narrow[][2] = { { 2048, 32 }, { 8192, 256 }, { 2048, 512 }, { 512, 64 } };
+        for (uint32_t i = 0; i < sizeof(narrow) / sizeof(narrow[0]); i++)
+            for (uint32_t T = 5; T <= 8; T++) test_q8_narrow8(&arena, narrow[i][0], narrow[i][1], T);
+    }
     {
         static const uint32_t kq_types[] = { 11u, 12u, 13u, 14u, 17u, 18u, 20u, 21u, 22u, 23u };
         for (uint32_t i = 0; i < sizeof(kq_types) / sizeof(kq_types[0]); i++) {

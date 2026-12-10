@@ -8156,6 +8156,75 @@ kernel void kernel_qwen4_batch_mm_q8<NTT_>(constant ds4_metal_args_qwen4_dense_m
 QWEN4_BATCH_MM_INSTANCE(1)
 QWEN4_BATCH_MM_INSTANCE(2)
 
+/* out[t][r] = w[r] . x[t] for verify batches of up to eight rows on narrow
+ * Q8_0 projections (out_rows <= 512).  A threadgroup owns NR output rows
+ * and its NSG simdgroups split K; inside a simdgroup eight lanes share a
+ * block, four quants each, so each step reads four whole blocks of every
+ * row.  Each activation load feeds NR rows and each dequantized weight
+ * eight tokens; the simdgroups reduce in threadgroup memory, so there is no
+ * separate split-K reduce dispatch.  x holds eight rows; rows past
+ * n_tokens are computed from scratch rows and not stored. */
+template <uint QWEN4_NQ8_NR, uint QWEN4_NQ8_NSG>
+kernel void kernel_qwen4_q8_narrow8(
+        constant ds4_metal_args_qwen4_dense_mm &args,
+        device const char  *w,
+        device const float *x,
+        device float       *out,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[QWEN4_NQ8_NSG][QWEN4_NQ8_NR * 8u];
+    const uint row0 = tgpig.x * QWEN4_NQ8_NR;
+    const uint nb = args.in_dim / 32u;
+    const uint b_lo = (sgitg * nb) / QWEN4_NQ8_NSG;
+    const uint b_hi = ((sgitg + 1u) * nb) / QWEN4_NQ8_NSG;
+    const uint q = (tiisg % 8u) * 4u;
+    float acc[QWEN4_NQ8_NR][8];
+#pragma unroll
+    for (uint n = 0; n < QWEN4_NQ8_NR; n++) {
+#pragma unroll
+        for (uint t = 0; t < 8u; t++) acc[n][t] = 0.0f;
+    }
+    device const char *wr = w + (uint64_t)row0 * args.row_bytes;
+    for (uint ib = b_lo + tiisg / 8u; ib < b_hi; ib += 4u) {
+        float4 xv[8];
+#pragma unroll
+        for (uint t = 0; t < 8u; t++) xv[t] = *(device const float4 *)(x + (uint64_t)t * args.in_dim + ib * 32u + q);
+#pragma unroll
+        for (uint n = 0; n < QWEN4_NQ8_NR; n++) {
+            device const char *blk = wr + (uint64_t)n * args.row_bytes + (uint64_t)ib * 34u;
+            const float d = (float)(*(device const half *)blk);
+            const packed_char4 qs = *(device const packed_char4 *)(blk + 2u + q);
+            const float4 wq = float4((float)qs[0], (float)qs[1], (float)qs[2], (float)qs[3]) * d;
+#pragma unroll
+            for (uint t = 0; t < 8u; t++) acc[n][t] += dot(wq, xv[t]);
+        }
+    }
+#pragma unroll
+    for (uint n = 0; n < QWEN4_NQ8_NR; n++) {
+#pragma unroll
+        for (uint t = 0; t < 8u; t++) {
+            const float v = simd_sum(acc[n][t]);
+            if (tiisg == 0) red[sgitg][n * 8u + t] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg < QWEN4_NQ8_NR * 8u) {
+        const uint n = tiisg / 8u, t = tiisg % 8u;
+        float v = 0.0f;
+#pragma unroll
+        for (uint s = 0; s < QWEN4_NQ8_NSG; s++) v += red[s][tiisg];
+        if (t < args.n_tokens && row0 + n < args.out_rows) out[(uint64_t)t * args.out_rows + row0 + n] = v;
+    }
+}
+
+#define QWEN4_NQ8_INSTANCE(NR_, NSG_) \
+template [[host_name("kernel_qwen4_q8_narrow8_r" #NR_ "_s" #NSG_)]] \
+kernel void kernel_qwen4_q8_narrow8<NR_, NSG_>(constant ds4_metal_args_qwen4_dense_mm &, device const char *, \
+        device const float *, device float *, uint3, ushort, ushort);
+QWEN4_NQ8_INSTANCE(2, 2)
+QWEN4_NQ8_INSTANCE(2, 8)
+
 /* 16 weights (quarters q0 and q0 + 1 of 32-wide block b, q0 even) of a
  * K-quant or IQ row, in logical order: the 16-value dequantizers take
  * il = 16-weight chunk of the 256-wide super-block. */

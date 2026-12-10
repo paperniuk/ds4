@@ -61978,6 +61978,21 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
                                            (uint32_t)in_dim, (uint32_t)out_dim);
         if (rc) return true;
     }
+    /* Qwen4-35B verify batches of five to eight rows on narrow Q8_0
+     * projections (HC down, shared expert gate/up, GDN alpha/beta): one
+     * dispatch with K split inside the threadgroup instead of a k-split
+     * batch GEMM plus reduce.  DS4_QWEN4_NO_NARROW_Q8=1 keeps the batch GEMM. */
+    if (!legacy && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && w->type == DS4_TENSOR_Q8_0 &&
+        n_tok >= 5u && n_tok <= 8u && out_dim <= 512u && (out_dim % 2u) == 0 && (in_dim % 128u) == 0 &&
+        ds4_gpu_tensor_bytes(x) >= 8u * in_dim * sizeof(float)) {
+        static int no_narrow = -1;
+        if (no_narrow < 0) no_narrow = getenv("DS4_QWEN4_NO_NARROW_Q8") != NULL;
+        if (!no_narrow) {
+            rc = ds4_gpu_qwen4_q8_narrow8_tensor(out, x, m->map, m->size, w->abs_offset, n_tok,
+                                                 (uint32_t)in_dim, (uint32_t)out_dim);
+            if (rc) return true;
+        }
+    }
     /* Q8 decode batches of 8 or 16 rows on fp32 simdgroup matrices: the
      * per-token kernel reads the matrix once per four rows and streams x
      * once per four weight rows; this reads the weights once and x once per

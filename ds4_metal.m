@@ -51985,6 +51985,8 @@ enum {
     QWEN4_K_DENSE_MM_REDUCE,
     QWEN4_K_BATCH_MM_Q8_T1,
     QWEN4_K_BATCH_MM_Q8_T2,
+    QWEN4_K_Q8_NARROW8_R2S2,
+    QWEN4_K_Q8_NARROW8_R2S8,
     QWEN4_K_BATCH_MM_KQ_11,
     QWEN4_K_BATCH_MM_KQ_12,
     QWEN4_K_BATCH_MM_KQ_13,
@@ -52205,6 +52207,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_dense_mm_reduce",
     "kernel_qwen4_batch_mm_q8_t1",
     "kernel_qwen4_batch_mm_q8_t2",
+    "kernel_qwen4_q8_narrow8_r2_s2",
+    "kernel_qwen4_q8_narrow8_r2_s8",
     "kernel_qwen4_batch_mm_kq_11",
     "kernel_qwen4_batch_mm_kq_12",
     "kernel_qwen4_batch_mm_kq_13",
@@ -55866,6 +55870,32 @@ int ds4_gpu_qwen4_batch_mm_q8_tensor(
     const uint64_t n = (uint64_t)n_tokens * out_rows;
     return qwen4_dispatch(QWEN4_K_DENSE_MM_REDUCE, &args, sizeof(args), br, 2,
                           MTLSizeMake((NSUInteger)((n + 255) / 256), 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+/* Verify batches of up to eight rows on narrow Q8_0 projections
+ * (kernel_qwen4_q8_narrow8).  x holds eight rows. */
+int ds4_gpu_qwen4_q8_narrow8_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    if (n_tokens == 0u || n_tokens > 8u || in_dim == 0u || (in_dim % 128u) != 0) return 0;
+    const uint32_t row_bytes = (in_dim / 32u) * 34u;
+    struct { uint32_t n_tokens, in_dim, out_rows, weight_type, row_bytes, n_split, pad1, pad2; } args =
+        { n_tokens, in_dim, out_rows, 8u, row_bytes, 1u, 0, 0 };
+    qwen4_bind b[3];
+    if (!qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)row_bytes * out_rows, "narrow q8 weight") ||
+        !qwen4_bind_tensor(&b[1], x, 8ull * in_dim * sizeof(float), "narrow q8 input") ||
+        !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "narrow q8 output")) {
+        return 0;
+    }
+    /* Two rows per threadgroup.  Tiny projections (GDN alpha/beta, 32 rows)
+     * split K over eight simdgroups, the rest over two (M1 Max, T = 8:
+     * 2048x32 10 us, 8192x256 30 us, 2048x512 19 us; the k-split batch
+     * GEMM plus reduce took 21, 52 and 31). */
+    const bool tiny = out_rows <= 64u;
+    if (out_rows % 2u) return 0;
+    return qwen4_dispatch(tiny ? QWEN4_K_Q8_NARROW8_R2S8 : QWEN4_K_Q8_NARROW8_R2S2, &args, sizeof(args), b, 3,
+                          MTLSizeMake(out_rows / 2u, 1, 1), MTLSizeMake(tiny ? 256u : 64u, 1, 1), 0);
 }
 
 /* Mixed-quant decode batches of up to eight rows (kernel_qwen4_batch_mm_kq).

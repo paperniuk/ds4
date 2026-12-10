@@ -61953,6 +61953,13 @@ static uint32_t g_qwen4_batch_mm_min = 5u;
 static uint32_t g_qwen4_batch_kq_min = 0u;
 
 /* rows > 0 limits the product to a contiguous leading prefix of w. */
+/* Rows the Q8 batch GEMM reads and writes for n_tok rows: one tile of 8
+ * or 16, or two of 16 past that.  A buffer of fewer rows (the verify
+ * logits hold only the draft rows) cannot take it. */
+static uint64_t qwen4_batch_mm_rows(uint32_t n_tok) {
+    return n_tok <= 8u ? 8u : n_tok <= 16u ? 16u : 32u;
+}
+
 static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *w,
                             const ds4_gpu_tensor *x, uint32_t n_tok, uint64_t rows) {
     const uint64_t in_dim = w->dim[0], full_dim = w->ndim >= 2 ? w->dim[1] : 1u;
@@ -61999,8 +62006,8 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
      * 32 rows.  DS4_QWEN4_NO_BATCH_MM=1 keeps the per-token kernel for A/B. */
     if (!legacy && w->type == DS4_TENSOR_Q8_0 && n_tok >= g_qwen4_batch_mm_min && n_tok <= 32u &&
         (in_dim % 32) == 0 && (out_dim % 32) == 0 && getenv("DS4_QWEN4_NO_BATCH_MM") == NULL &&
-        ds4_gpu_tensor_bytes(x) >= 32u * in_dim * sizeof(float) &&
-        ds4_gpu_tensor_bytes(out) >= 32u * out_dim * sizeof(float)) {
+        ds4_gpu_tensor_bytes(x) >= qwen4_batch_mm_rows(n_tok) * in_dim * sizeof(float) &&
+        ds4_gpu_tensor_bytes(out) >= qwen4_batch_mm_rows(n_tok) * out_dim * sizeof(float)) {
         /* Other widths round up to the tile: rows past n_tok are scratch
          * rows both buffers hold, computed and ignored.  Past sixteen rows
          * the second half is a second product on views of both. */

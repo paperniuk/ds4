@@ -1,4 +1,4 @@
-/* DFlash2 speculative decode for a Qwen3.8 session: the server path.
+/* DFlash2 speculative decode for a Qwen session: the server path.
  * Included by ds4.c inside the Qwen GPU section, after the session struct
  * and the MTP cycle helpers.
  *
@@ -22,18 +22,10 @@
 #ifndef DS4_QWEN4_DFLASH_SESSION_H
 #define DS4_QWEN4_DFLASH_SESSION_H
 
-/* The drafter runs a session when its weights loaded (DS4_QWEN_DFLASH) and
- * DS4_QWEN4_DFL is not 0. */
-static bool qwen4_dfl_session_wanted(const ds4_engine *e) {
-    const char *env = getenv("DS4_QWEN4_DFL");
-    if (env && env[0] == '0') return false;
-    return e->glm_mtp && g_qwen4_dfl.loaded &&
-           qwen4_dfl_runtime_init(&e->model, &e->weights);
-}
-
 static void qwen4_dfl_session_init(ds4_session *s) {
+    const ds4_engine *e = s->engine;
     s->qwen4_forced_set = false;
-    s->qwen4_dfl = qwen4_dfl_session_wanted(s->engine);
+    s->qwen4_dfl = qwen4_dfl_requested(e) && qwen4_dfl_runtime_init(&e->model, &e->weights);
     if (!s->qwen4_dfl) return;
     s->qwen4_graph.dfl_capture = true;
     fprintf(stderr, "ds4: DFlash2 drafts this session's speculative decode\n");
@@ -62,7 +54,7 @@ static uint32_t qwen4_dfl_max_rows(const ds4_qwen4_gpu_graph *g, int accepted_ca
 }
 
 static int qwen4_dfl_session_fail(ds4_session *s, char *err, size_t errlen, const char *what) {
-    if (errlen) snprintf(err, errlen, "Qwen3.8 DFlash2: %s", what);
+    if (errlen) snprintf(err, errlen, "Qwen DFlash2: %s", what);
     s->checkpoint_valid = false;
     return -1;
 }

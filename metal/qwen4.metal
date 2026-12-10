@@ -7575,7 +7575,6 @@ kernel void kernel_qwen4_dfl_stream_mean(
 #define QWEN4_DFL_QH 32u
 #define QWEN4_DFL_KVH 8u
 #define QWEN4_DFL_WIN 2048u
-#define QWEN4_DFL_GROUPS 160u
 
 struct ds4_metal_args_qwen4_dfl_rms {
     uint32_t rows;
@@ -7683,9 +7682,9 @@ struct ds4_metal_args_qwen4_dfl_qk {
     uint32_t pad0;
 };
 
-/* Block rows: q|k|v [rows][6144] -> q [rows][32][128] and the block's own
- * keys and values [rows][8][128], q and k normalized and rotated.  One
- * threadgroup of 128 per (row, head of 40: 32 query then 8 key heads). */
+/* Normalize and rotate the block's queries and keys. One threadgroup of
+ * 128 per row and head, with the query heads before the key heads. */
+template <uint QH, uint KVH>
 kernel void kernel_qwen4_dfl_qk(
         constant ds4_metal_args_qwen4_dfl_qk & args,
         device const float *qkv,
@@ -7699,26 +7698,32 @@ kernel void kernel_qwen4_dfl_qk(
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint h = tgpig.x, r = tgpig.y;
-    if (r >= args.rows || h >= QWEN4_DFL_QH + QWEN4_DFL_KVH) return;
+    if (r >= args.rows || h >= QH + KVH) return;
     threadgroup float part[4];
     threadgroup float tmp[QWEN4_DFL_HD];
-    device const float *row = qkv + (uint64_t)r * (QWEN4_DFL_QH + 2u * QWEN4_DFL_KVH) * QWEN4_DFL_HD;
+    device const float *row = qkv + (uint64_t)r * (QH + 2u * KVH) * QWEN4_DFL_HD;
     const uint pos = args.pos0 + r;
-    if (h < QWEN4_DFL_QH) {
-        qwen4_dfl_norm_rope(row + h * QWEN4_DFL_HD, q + ((uint64_t)r * QWEN4_DFL_QH + h) * QWEN4_DFL_HD,
+    if (h < QH) {
+        qwen4_dfl_norm_rope(row + h * QWEN4_DFL_HD, q + ((uint64_t)r * QH + h) * QWEN4_DFL_HD,
                             q_norm, pos, args.theta, tid, sgitg, tiisg, part, tmp);
     } else {
-        const uint kh = h - QWEN4_DFL_QH;
-        qwen4_dfl_norm_rope(row + (QWEN4_DFL_QH + kh) * QWEN4_DFL_HD,
-                            bk + ((uint64_t)r * QWEN4_DFL_KVH + kh) * QWEN4_DFL_HD,
+        const uint kh = h - QH;
+        qwen4_dfl_norm_rope(row + (QH + kh) * QWEN4_DFL_HD,
+                            bk + ((uint64_t)r * KVH + kh) * QWEN4_DFL_HD,
                             k_norm, pos, args.theta, tid, sgitg, tiisg, part, tmp);
-        bv[((uint64_t)r * QWEN4_DFL_KVH + kh) * QWEN4_DFL_HD + tid] =
-            row[(QWEN4_DFL_QH + QWEN4_DFL_KVH + kh) * QWEN4_DFL_HD + tid];
+        bv[((uint64_t)r * KVH + kh) * QWEN4_DFL_HD + tid] =
+            row[(QH + KVH + kh) * QWEN4_DFL_HD + tid];
     }
 }
 
-/* Context rows: k|v [rows][2048] at positions pos0.. -> the ring slots
- * (pos % 2048) of keys (normalized, rotated) and values, [8][2048][128]. */
+typedef decltype(kernel_qwen4_dfl_qk<32, 8>) qwen4_dfl_qk_t;
+template [[host_name("kernel_qwen4_dfl_qk")]]
+kernel qwen4_dfl_qk_t kernel_qwen4_dfl_qk<32, 8>;
+template [[host_name("kernel_qwen4_dfl_qk_h16k2")]]
+kernel qwen4_dfl_qk_t kernel_qwen4_dfl_qk<16, 2>;
+
+/* Normalize and rotate each context key and write its K/V ring slot. */
+template <uint KVH>
 kernel void kernel_qwen4_dfl_ctx_kv(
         constant ds4_metal_args_qwen4_dfl_qk & args,
         device const float *kv,
@@ -7730,52 +7735,62 @@ kernel void kernel_qwen4_dfl_ctx_kv(
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint kh = tgpig.x, r = tgpig.y;
-    if (r >= args.rows || kh >= QWEN4_DFL_KVH) return;
+    if (r >= args.rows || kh >= KVH) return;
     threadgroup float part[4];
     threadgroup float tmp[QWEN4_DFL_HD];
     const uint pos = args.pos0 + r, slot = pos % QWEN4_DFL_WIN;
-    device const float *row = kv + (uint64_t)r * 2u * QWEN4_DFL_KVH * QWEN4_DFL_HD;
+    device const float *row = kv + (uint64_t)r * 2u * KVH * QWEN4_DFL_HD;
     const uint64_t at = ((uint64_t)kh * QWEN4_DFL_WIN + slot) * QWEN4_DFL_HD;
     qwen4_dfl_norm_rope(row + kh * QWEN4_DFL_HD, ring_k + at, k_norm, pos, args.theta, tid, sgitg, tiisg, part, tmp);
-    ring_v[at + tid] = row[(QWEN4_DFL_KVH + kh) * QWEN4_DFL_HD + tid];
+    ring_v[at + tid] = row[(KVH + kh) * QWEN4_DFL_HD + tid];
 }
+
+typedef decltype(kernel_qwen4_dfl_ctx_kv<8>) qwen4_dfl_ctx_kv_t;
+template [[host_name("kernel_qwen4_dfl_ctx_kv")]]
+kernel qwen4_dfl_ctx_kv_t kernel_qwen4_dfl_ctx_kv<8>;
+template [[host_name("kernel_qwen4_dfl_ctx_kv_h16k2")]]
+kernel qwen4_dfl_ctx_kv_t kernel_qwen4_dfl_ctx_kv<2>;
 
 struct ds4_metal_args_qwen4_dfl_attn {
     uint32_t rows;       /* block rows, at positions n .. n + rows - 1 */
     uint32_t n;          /* context rows committed: positions [lo, n) */
     uint32_t lo;         /* first committed position the ring holds */
-    uint32_t pad1;
+    uint32_t causal;
 };
 
 /* The draft's attention: block row r (position n + r) of query head h sees
- * the context keys of positions >= n + r - 2047 and every block row's key.
+ * the context keys of positions >= n + r - 2047 and the visible keys of the block.
  * One threadgroup of 256 per (row, pair of query heads sharing a KV head). */
+template <uint QH, uint KVH>
 kernel void kernel_qwen4_dfl_attn(
         constant ds4_metal_args_qwen4_dfl_attn & args,
-        device const float *q,       /* [rows][32][128] */
-        device const float *ring_k,  /* [8][2048][128] */
+        device const float *q,       /* [rows][QH][128] */
+        device const float *ring_k,  /* [KVH][2048][128] */
         device const float *ring_v,
-        device const float *bk,      /* [rows][8][128] */
+        device const float *bk,      /* [rows][KVH][128] */
         device const float *bv,
-        device float       *out,     /* [rows][32*128] */
+        device float       *out,     /* [rows][QH*128] */
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint pair = tgpig.x, r = tgpig.y;
-    if (r >= args.rows || pair >= QWEN4_DFL_QH / 2u) return;
-    const uint h0 = pair * 2u, kh = h0 / 4u;
+    if (r >= args.rows || pair >= QH / 2u) return;
+    const uint h0 = pair * 2u, kh = h0 / (QH / KVH);
     const uint qpos = args.n + r;
     const uint lo = max(args.lo, qpos >= QWEN4_DFL_WIN - 1u ? qpos - (QWEN4_DFL_WIN - 1u) : 0u);
     const uint nctx = args.n > lo ? args.n - lo : 0u;
-    const uint nk = nctx + args.rows;
+    uint nk = nctx + args.rows;
+    if constexpr (QH == 16u) {
+        if (args.causal) nk = nctx + r + 1u;
+    }
     threadgroup float qs[2][QWEN4_DFL_HD];
     threadgroup float sc[2][QWEN4_DFL_WIN + 16u];
     threadgroup float red[2][8];
     threadgroup float acc[2][2][QWEN4_DFL_HD];
     if (tid < 2u * QWEN4_DFL_HD) {
         const uint hh = tid / QWEN4_DFL_HD, d = tid % QWEN4_DFL_HD;
-        qs[hh][d] = q[((uint64_t)r * QWEN4_DFL_QH + h0 + hh) * QWEN4_DFL_HD + d];
+        qs[hh][d] = q[((uint64_t)r * QH + h0 + hh) * QWEN4_DFL_HD + d];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float scale = 0.08838834764831845f;
@@ -7783,7 +7798,7 @@ kernel void kernel_qwen4_dfl_attn(
     for (uint j = tid; j < nk; j += 256u) {
         device const float *kr;
         if (j < nctx) kr = ring_k + ((uint64_t)kh * QWEN4_DFL_WIN + (lo + j) % QWEN4_DFL_WIN) * QWEN4_DFL_HD;
-        else kr = bk + ((uint64_t)(j - nctx) * QWEN4_DFL_KVH + kh) * QWEN4_DFL_HD;
+        else kr = bk + ((uint64_t)(j - nctx) * KVH + kh) * QWEN4_DFL_HD;
         float s0 = 0.0f, s1 = 0.0f;
         for (uint d = 0; d < QWEN4_DFL_HD; d += 4u) {
             const float4 kv4 = *(device const float4 *)(kr + d);
@@ -7816,7 +7831,7 @@ kernel void kernel_qwen4_dfl_attn(
     for (uint j = hf; j < nk; j += 2u) {
         device const float *vr;
         if (j < nctx) vr = ring_v + ((uint64_t)kh * QWEN4_DFL_WIN + (lo + j) % QWEN4_DFL_WIN) * QWEN4_DFL_HD;
-        else vr = bv + ((uint64_t)(j - nctx) * QWEN4_DFL_KVH + kh) * QWEN4_DFL_HD;
+        else vr = bv + ((uint64_t)(j - nctx) * KVH + kh) * QWEN4_DFL_HD;
         const float v = vr[d];
         a0 += sc[0][j] * v;
         a1 += sc[1][j] * v;
@@ -7827,10 +7842,16 @@ kernel void kernel_qwen4_dfl_attn(
     if (tid < 2u * QWEN4_DFL_HD) {
         const uint hh = tid / QWEN4_DFL_HD, dd = tid % QWEN4_DFL_HD;
         const float s = hh ? sum1 : sum0;
-        out[(uint64_t)r * QWEN4_DFL_QH * QWEN4_DFL_HD + (h0 + hh) * QWEN4_DFL_HD + dd] =
+        out[(uint64_t)r * QH * QWEN4_DFL_HD + (h0 + hh) * QWEN4_DFL_HD + dd] =
             (acc[hh][0][dd] + acc[hh][1][dd]) / s;
     }
 }
+
+typedef decltype(kernel_qwen4_dfl_attn<32, 8>) qwen4_dfl_attn_t;
+template [[host_name("kernel_qwen4_dfl_attn")]]
+kernel qwen4_dfl_attn_t kernel_qwen4_dfl_attn<32, 8>;
+template [[host_name("kernel_qwen4_dfl_attn_h16k2")]]
+kernel qwen4_dfl_attn_t kernel_qwen4_dfl_attn<16, 2>;
 
 struct ds4_metal_args_qwen4_dfl_swiglu {
     uint32_t n;      /* elements */
@@ -7853,6 +7874,11 @@ struct ds4_metal_args_qwen4_dfl_attn_split {
     uint32_t n;          /* context positions committed: [lo, n) */
     uint32_t n_split;    /* key slices */
     uint32_t lo;         /* first committed position the ring holds */
+};
+
+struct ds4_metal_args_qwen4_dfl_attn_split_h16k2 {
+    ds4_metal_args_qwen4_dfl_attn_split split;
+    uint32_t causal;
 };
 
 /* The draft's attention in key slices: one threadgroup of 256 per (KV head,
@@ -7930,29 +7956,120 @@ kernel void kernel_qwen4_dfl_attn_split(
     for (uint i = 0; i < 16u; i++) o[2u + d0 + i] = acc[i];
 }
 
+/* One 512-thread group handles a KV head and key slice. Each query (one
+ * block row and one of eight heads) uses eight lanes of 16 channels. The
+ * group loads eight K/V rows into shared memory once and reuses them for
+ * all 64 queries before loading the next tile. */
+[[max_total_threads_per_threadgroup(512)]]
+kernel void kernel_qwen4_dfl_attn_split_h16k2(
+        constant ds4_metal_args_qwen4_dfl_attn_split_h16k2 & params,
+        device const float *q,
+        device const float *ring_k,
+        device const float *ring_v,
+        device const float *bk,
+        device const float *bv,
+        device float       *part,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constant auto &args = params.split;
+    constexpr uint QH = 16u, KVH = 2u, heads = QH / KVH;
+    const uint kh = tgpig.x, sl = tgpig.y;
+    const uint qi = tid / 8u, sub = tid % 8u, d0 = sub * 16u;
+    const uint r = qi / heads, hh = qi % heads;
+    const uint lo0 = max(args.lo, args.n >= QWEN4_DFL_WIN - 1u ? args.n - (QWEN4_DFL_WIN - 1u) : 0u);
+    const uint nctx = args.n - lo0;
+    const uint nk = nctx + args.rows;
+    const uint per = (nk + args.n_split - 1u) / args.n_split;
+    const uint j0 = sl * per, j1 = min(nk, j0 + per);
+    const uint qpos = args.n + r;
+    const uint lo_r = max(lo0, qpos >= QWEN4_DFL_WIN - 1u ? qpos - (QWEN4_DFL_WIN - 1u) : 0u);
+    threadgroup float4 tile[8][64];  /* K and V, 32 vectors each */
+    float4 qv[4], acc[4];
+    for (uint i = 0; i < 4u; i++) {
+        qv[i] = r < args.rows
+            ? *(device const float4 *)(q + ((uint64_t)r * QH + kh * heads + hh) * QWEN4_DFL_HD + d0 + 4u * i)
+                * 0.08838834764831845f
+            : float4(0.0f);
+        acc[i] = float4(0.0f);
+    }
+    float m = -FLT_MAX, l = 0.0f;
+    for (uint base = j0; base < j1; base += 8u) {
+        const uint row = tid / 64u, vec = tid % 64u;
+        const uint j = base + row;
+        if (j < j1) {
+            const uint d = (vec % 32u) * 4u;
+            if (j < nctx) {
+                const uint64_t at = ((uint64_t)kh * QWEN4_DFL_WIN + (lo0 + j) % QWEN4_DFL_WIN) * QWEN4_DFL_HD;
+                tile[row][vec] = *(device const float4 *)((vec < 32u ? ring_k : ring_v) + at + d);
+            } else {
+                const uint64_t at = ((uint64_t)(j - nctx) * KVH + kh) * QWEN4_DFL_HD;
+                tile[row][vec] = *(device const float4 *)((vec < 32u ? bk : bv) + at + d);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = base; k < min(j1, base + 8u); k++) {
+            const bool vis = k < nctx ? lo0 + k >= lo_r : (!params.causal || k - nctx <= r);
+            const uint t = k - base, col = sub * 4u;
+            float s = 0.0f;
+            for (uint i = 0; i < 4u; i++) s += dot(tile[t][col + i], qv[i]);
+            s += simd_shuffle_xor(s, 1);
+            s += simd_shuffle_xor(s, 2);
+            s += simd_shuffle_xor(s, 4);
+            if (!vis || r >= args.rows) continue;
+            float p;
+            if (s > m) {
+                const float c = exp(m - s);
+                l *= c;
+                for (uint i = 0; i < 4u; i++) acc[i] *= c;
+                m = s;
+                p = 1.0f;
+            } else {
+                p = exp(s - m);
+            }
+            l += p;
+            for (uint i = 0; i < 4u; i++) acc[i] += p * tile[t][32u + col + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *o = part + (((uint64_t)kh * args.n_split + sl) * (8u * heads) + qi) * 130u;
+    if (sub == 0) { o[0] = m; o[1] = l; }
+    for (uint i = 0; i < 4u; i++) {
+        /* The two scalar softmax fields leave the output unaligned. */
+        for (uint d = 0; d < 4u; d++) o[2u + d0 + i * 4u + d] = acc[i][d];
+    }
+}
+
 /* Merge the key slices of kernel_qwen4_dfl_attn_split: one threadgroup of
  * 128 (dims) per (KV head, query). */
+template <uint QH, uint KVH>
 kernel void kernel_qwen4_dfl_attn_merge(
         constant ds4_metal_args_qwen4_dfl_attn_split & args,
         device const float *part,
-        device float       *out,     /* [rows][32*128] */
+        device float       *out,     /* [rows][QH*128] */
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
     const uint kh = tgpig.x, qi = tgpig.y;
-    const uint r = qi / 4u, hh = qi % 4u;
+    constexpr uint heads = QH / KVH;
+    const uint r = qi / heads, hh = qi % heads;
     if (r >= args.rows) return;
     float mx = -FLT_MAX;
     for (uint s = 0; s < args.n_split; s++) {
-        device const float *p = part + (((uint64_t)kh * args.n_split + s) * 32u + qi) * 130u;
+        device const float *p = part + (((uint64_t)kh * args.n_split + s) * (8u * heads) + qi) * 130u;
         if (p[1] > 0.0f) mx = max(mx, p[0]);
     }
     float l = 0.0f, a = 0.0f;
     for (uint s = 0; s < args.n_split; s++) {
-        device const float *p = part + (((uint64_t)kh * args.n_split + s) * 32u + qi) * 130u;
+        device const float *p = part + (((uint64_t)kh * args.n_split + s) * (8u * heads) + qi) * 130u;
         if (p[1] <= 0.0f) continue;
         const float c = exp(p[0] - mx);
         l += p[1] * c;
         a += p[2u + tid] * c;
     }
-    out[(uint64_t)r * QWEN4_DFL_QH * QWEN4_DFL_HD + (kh * 4u + hh) * QWEN4_DFL_HD + tid] = a / l;
+    out[(uint64_t)r * QH * QWEN4_DFL_HD + (kh * heads + hh) * QWEN4_DFL_HD + tid] = a / l;
 }
+
+typedef decltype(kernel_qwen4_dfl_attn_merge<32, 8>) qwen4_dfl_attn_merge_t;
+template [[host_name("kernel_qwen4_dfl_attn_merge")]]
+kernel qwen4_dfl_attn_merge_t kernel_qwen4_dfl_attn_merge<32, 8>;
+template [[host_name("kernel_qwen4_dfl_attn_merge_h16k2")]]
+kernel qwen4_dfl_attn_merge_t kernel_qwen4_dfl_attn_merge<16, 2>;

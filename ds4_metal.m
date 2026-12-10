@@ -51589,11 +51589,16 @@ enum {
     QWEN4_K_DFL_RMS,
     QWEN4_K_DFL_CONV,
     QWEN4_K_DFL_QK,
+    QWEN4_K_DFL_QK_H16K2,
     QWEN4_K_DFL_CTX_KV,
+    QWEN4_K_DFL_CTX_KV_H16K2,
     QWEN4_K_DFL_ATTN,
+    QWEN4_K_DFL_ATTN_H16K2,
     QWEN4_K_DFL_SWIGLU,
     QWEN4_K_DFL_ATTN_SPLIT,
+    QWEN4_K_DFL_ATTN_SPLIT_H16K2,
     QWEN4_K_DFL_ATTN_MERGE,
+    QWEN4_K_DFL_ATTN_MERGE_H16K2,
     QWEN4_K_COUNT,
 };
 
@@ -51787,11 +51792,16 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_dfl_rms",
     "kernel_qwen4_dfl_conv",
     "kernel_qwen4_dfl_qk",
+    "kernel_qwen4_dfl_qk_h16k2",
     "kernel_qwen4_dfl_ctx_kv",
+    "kernel_qwen4_dfl_ctx_kv_h16k2",
     "kernel_qwen4_dfl_attn",
+    "kernel_qwen4_dfl_attn_h16k2",
     "kernel_qwen4_dfl_swiglu",
     "kernel_qwen4_dfl_attn_split",
+    "kernel_qwen4_dfl_attn_split_h16k2",
     "kernel_qwen4_dfl_attn_merge",
+    "kernel_qwen4_dfl_attn_merge_h16k2",
 };
 
 /* Compact KV: K/V rows of D int8 plus D/32 half block scales, and half raw
@@ -52354,74 +52364,90 @@ int ds4_gpu_qwen4_dfl_conv_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, 
 
 int ds4_gpu_qwen4_dfl_qk_tensor(ds4_gpu_tensor *q, ds4_gpu_tensor *bk, ds4_gpu_tensor *bv, const ds4_gpu_tensor *qkv,
                                 const void *map, uint64_t size, uint64_t qn_off, uint64_t kn_off,
-                                uint32_t rows, uint32_t pos0, float theta) {
+                                uint32_t rows, uint32_t pos0, float theta, uint32_t q_heads, uint32_t kv_heads) {
     struct { uint32_t rows, pos0; float theta; uint32_t pad0; } args = { rows, pos0, theta, 0 };
+    const bool h16k2 = q_heads == 16u && kv_heads == 2u;
+    if (!h16k2 && (q_heads != 32u || kv_heads != 8u)) return 0;
+    const uint32_t q_dim = q_heads * 128u, kv_dim = kv_heads * 128u;
     qwen4_bind b[6];
-    if (!rows || !qwen4_bind_tensor(&b[0], qkv, (uint64_t)rows * 6144u * sizeof(float), "dflash qkv") ||
+    if (!rows || !qwen4_bind_tensor(&b[0], qkv, (uint64_t)rows * (q_dim + 2u * kv_dim) * sizeof(float), "dflash qkv") ||
         !qwen4_bind_weight(&b[1], map, size, qn_off, 128u * sizeof(float), "dflash q norm") ||
         !qwen4_bind_weight(&b[2], map, size, kn_off, 128u * sizeof(float), "dflash k norm") ||
-        !qwen4_bind_tensor(&b[3], q, (uint64_t)rows * 4096u * sizeof(float), "dflash q") ||
-        !qwen4_bind_tensor(&b[4], bk, (uint64_t)rows * 1024u * sizeof(float), "dflash block keys") ||
-        !qwen4_bind_tensor(&b[5], bv, (uint64_t)rows * 1024u * sizeof(float), "dflash block values")) return 0;
-    return qwen4_dispatch(QWEN4_K_DFL_QK, &args, sizeof(args), b, 6, MTLSizeMake(40, rows, 1),
+        !qwen4_bind_tensor(&b[3], q, (uint64_t)rows * q_dim * sizeof(float), "dflash q") ||
+        !qwen4_bind_tensor(&b[4], bk, (uint64_t)rows * kv_dim * sizeof(float), "dflash block keys") ||
+        !qwen4_bind_tensor(&b[5], bv, (uint64_t)rows * kv_dim * sizeof(float), "dflash block values")) return 0;
+    return qwen4_dispatch(h16k2 ? QWEN4_K_DFL_QK_H16K2 : QWEN4_K_DFL_QK, &args, sizeof(args), b, 6, MTLSizeMake(q_heads + kv_heads, rows, 1),
                           MTLSizeMake(128, 1, 1), 0);
 }
 
 int ds4_gpu_qwen4_dfl_ctx_kv_tensor(ds4_gpu_tensor *ring_k, ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *kv,
                                     const void *map, uint64_t size, uint64_t kn_off,
-                                    uint32_t rows, uint32_t pos0, float theta) {
+                                    uint32_t rows, uint32_t pos0, float theta, uint32_t kv_heads) {
     struct { uint32_t rows, pos0; float theta; uint32_t pad0; } args = { rows, pos0, theta, 0 };
+    if (kv_heads != 2u && kv_heads != 8u) return 0;
+    const uint32_t kv_dim = kv_heads * 128u;
     qwen4_bind b[4];
-    const uint64_t ring = 8ull * 2048u * 128u * sizeof(float);
-    if (!rows || !qwen4_bind_tensor(&b[0], kv, (uint64_t)rows * 2048u * sizeof(float), "dflash context kv") ||
+    const uint64_t ring = (uint64_t)kv_dim * 2048u * sizeof(float);
+    if (!rows || !qwen4_bind_tensor(&b[0], kv, (uint64_t)rows * 2u * kv_dim * sizeof(float), "dflash context kv") ||
         !qwen4_bind_weight(&b[1], map, size, kn_off, 128u * sizeof(float), "dflash k norm") ||
         !qwen4_bind_tensor(&b[2], ring_k, ring, "dflash ring keys") ||
         !qwen4_bind_tensor(&b[3], ring_v, ring, "dflash ring values")) return 0;
-    return qwen4_dispatch(QWEN4_K_DFL_CTX_KV, &args, sizeof(args), b, 4, MTLSizeMake(8, rows, 1),
+    return qwen4_dispatch(kv_heads == 2u ? QWEN4_K_DFL_CTX_KV_H16K2 : QWEN4_K_DFL_CTX_KV, &args, sizeof(args), b, 4, MTLSizeMake(kv_heads, rows, 1),
                           MTLSizeMake(128, 1, 1), 0);
 }
 
 int ds4_gpu_qwen4_dfl_attn_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *ring_k,
                                   const ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *bk, const ds4_gpu_tensor *bv,
-                                  uint32_t rows, uint32_t n, uint32_t lo) {
-    struct { uint32_t rows, n, lo, pad1; } args = { rows, n, lo, 0 };
+                                  uint32_t rows, uint32_t n, uint32_t lo, uint32_t q_heads, uint32_t kv_heads, bool causal) {
+    struct { uint32_t rows, n, lo, causal; } args = { rows, n, lo, causal };
+    const bool h16k2 = q_heads == 16u && kv_heads == 2u;
+    if (!h16k2 && (q_heads != 32u || kv_heads != 8u)) return 0;
+    const uint32_t q_dim = q_heads * 128u, kv_dim = kv_heads * 128u;
     qwen4_bind b[6];
-    const uint64_t ring = 8ull * 2048u * 128u * sizeof(float);
+    const uint64_t ring = (uint64_t)kv_dim * 2048u * sizeof(float);
     if (!rows || rows > 16u ||
-        !qwen4_bind_tensor(&b[0], q, (uint64_t)rows * 4096u * sizeof(float), "dflash attn q") ||
+        !qwen4_bind_tensor(&b[0], q, (uint64_t)rows * q_dim * sizeof(float), "dflash attn q") ||
         !qwen4_bind_tensor(&b[1], ring_k, ring, "dflash attn ring keys") ||
         !qwen4_bind_tensor(&b[2], ring_v, ring, "dflash attn ring values") ||
-        !qwen4_bind_tensor(&b[3], bk, (uint64_t)rows * 1024u * sizeof(float), "dflash attn block keys") ||
-        !qwen4_bind_tensor(&b[4], bv, (uint64_t)rows * 1024u * sizeof(float), "dflash attn block values") ||
-        !qwen4_bind_tensor(&b[5], out, (uint64_t)rows * 4096u * sizeof(float), "dflash attn output")) return 0;
-    return qwen4_dispatch(QWEN4_K_DFL_ATTN, &args, sizeof(args), b, 6, MTLSizeMake(16, rows, 1),
+        !qwen4_bind_tensor(&b[3], bk, (uint64_t)rows * kv_dim * sizeof(float), "dflash attn block keys") ||
+        !qwen4_bind_tensor(&b[4], bv, (uint64_t)rows * kv_dim * sizeof(float), "dflash attn block values") ||
+        !qwen4_bind_tensor(&b[5], out, (uint64_t)rows * q_dim * sizeof(float), "dflash attn output")) return 0;
+    return qwen4_dispatch(h16k2 ? QWEN4_K_DFL_ATTN_H16K2 : QWEN4_K_DFL_ATTN, &args, sizeof(args), b, 6, MTLSizeMake(q_heads / 2u, rows, 1),
                           MTLSizeMake(256, 1, 1), 0);
 }
 
-/* Key-sliced draft attention: part holds [8][32][32][130] floats. */
+/* Partials hold [KV heads][slice][8 rows * heads per KV head][130]. */
 int ds4_gpu_qwen4_dfl_attn_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *ring_k,
                                         const ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *bk, const ds4_gpu_tensor *bv,
-                                        ds4_gpu_tensor *part, uint32_t rows, uint32_t n, uint32_t lo) {
+                                        ds4_gpu_tensor *part, uint32_t rows, uint32_t n, uint32_t lo, uint32_t q_heads, uint32_t kv_heads, bool causal) {
     if (!rows || rows > 8u) return 0;
     if (lo > n) lo = n;
     const uint32_t nctx = n - lo >= 2047u ? 2047u : n - lo;
-    uint32_t n_split = (nctx + rows + 63u) / 64u;
-    if (n_split < 1u) n_split = 1u;
+    const bool h16k2 = q_heads == 16u && kv_heads == 2u;
+    if (!h16k2 && (q_heads != 32u || kv_heads != 8u)) return 0;
+    const uint32_t q_dim = q_heads * 128u, kv_dim = kv_heads * 128u;
+    const uint32_t heads_per_kv = q_heads / kv_heads;
+    /* More slices keep the GPU busy with only two KV heads on the 35B. */
+    const uint32_t keys_per_slice = h16k2 ? 16u : 64u;
+    uint32_t n_split = (nctx + rows + keys_per_slice - 1u) / keys_per_slice;
     if (n_split > 32u) n_split = 32u;
-    struct { uint32_t rows, n, n_split, lo; } args = { rows, n, n_split, lo };
-    const uint64_t ring = 8ull * 2048u * 128u * sizeof(float);
+    struct dfl_split_args { uint32_t rows, n, n_split, lo; } args = { rows, n, n_split, lo };
+    struct { struct dfl_split_args split; uint32_t causal; } args_h16k2 = { args, causal };
+    const uint64_t ring = (uint64_t)kv_dim * 2048u * sizeof(float);
     qwen4_bind b[6];
-    if (!qwen4_bind_tensor(&b[0], q, (uint64_t)rows * 4096u * sizeof(float), "dflash attn q") ||
+    if (!qwen4_bind_tensor(&b[0], q, (uint64_t)rows * q_dim * sizeof(float), "dflash attn q") ||
         !qwen4_bind_tensor(&b[1], ring_k, ring, "dflash attn ring keys") ||
         !qwen4_bind_tensor(&b[2], ring_v, ring, "dflash attn ring values") ||
-        !qwen4_bind_tensor(&b[3], bk, (uint64_t)rows * 1024u * sizeof(float), "dflash attn block keys") ||
-        !qwen4_bind_tensor(&b[4], bv, (uint64_t)rows * 1024u * sizeof(float), "dflash attn block values") ||
-        !qwen4_bind_tensor(&b[5], part, 8ull * n_split * 32u * 130u * sizeof(float), "dflash attn partials")) return 0;
-    if (!qwen4_dispatch(QWEN4_K_DFL_ATTN_SPLIT, &args, sizeof(args), b, 6, MTLSizeMake(8, n_split, 1),
-                        MTLSizeMake(256, 1, 1), 0)) return 0;
+        !qwen4_bind_tensor(&b[3], bk, (uint64_t)rows * kv_dim * sizeof(float), "dflash attn block keys") ||
+        !qwen4_bind_tensor(&b[4], bv, (uint64_t)rows * kv_dim * sizeof(float), "dflash attn block values") ||
+        !qwen4_bind_tensor(&b[5], part, (uint64_t)q_heads * n_split * 8u * 130u * sizeof(float), "dflash attn partials")) return 0;
+    if (!qwen4_dispatch(h16k2 ? QWEN4_K_DFL_ATTN_SPLIT_H16K2 : QWEN4_K_DFL_ATTN_SPLIT,
+                        h16k2 ? (const void *)&args_h16k2 : &args,
+                        h16k2 ? sizeof(args_h16k2) : sizeof(args), b, 6,
+                        MTLSizeMake(kv_heads, n_split, 1), MTLSizeMake(h16k2 ? 512 : 256, 1, 1), 0)) return 0;
     qwen4_bind bm[2] = { b[5] };
-    if (!qwen4_bind_tensor(&bm[1], out, (uint64_t)rows * 4096u * sizeof(float), "dflash attn output")) return 0;
-    return qwen4_dispatch(QWEN4_K_DFL_ATTN_MERGE, &args, sizeof(args), bm, 2, MTLSizeMake(8, 4u * rows, 1),
+    if (!qwen4_bind_tensor(&bm[1], out, (uint64_t)rows * q_dim * sizeof(float), "dflash attn output")) return 0;
+    return qwen4_dispatch(h16k2 ? QWEN4_K_DFL_ATTN_MERGE_H16K2 : QWEN4_K_DFL_ATTN_MERGE, &args, sizeof(args), bm, 2, MTLSizeMake(kv_heads, heads_per_kv * rows, 1),
                           MTLSizeMake(128, 1, 1), 0);
 }
 

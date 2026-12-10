@@ -384,20 +384,21 @@ static void test_qwen4_dflash_replay_equal(ds4_session *live, ds4_session *fresh
     TEST_ASSERT(gap < 0.05f);
 }
 
-/* DFlash2 (DS4_QWEN_DFLASH, DS4_QWEN_MTP_GGUF and DS4_TEST_GLM_MTP=1): greedy and sampled
+/* DFlash2 (DS4_QWEN_DFLASH and DS4_TEST_GLM_MTP=1): greedy and sampled
  * blocks leave the state a plain replay of their tokens reaches, and a
  * rewind into the last block restores that row from the verify tape. */
 static void test_qwen4_dflash(void) {
     ds4_engine *engine = test_get_engine(false);
     const char *dfl = getenv("DS4_QWEN_DFLASH");
     if (!engine || !ds4_engine_is_qwen4(engine) || !dfl || !dfl[0] || !test_env_bool("DS4_TEST_GLM_MTP")) {
-        puts("qwen4-dflash: Qwen3.8 model with DS4_QWEN_DFLASH and DS4_TEST_GLM_MTP=1 required, skipped");
+        puts("qwen4-dflash: Qwen target with DS4_QWEN_DFLASH and DS4_TEST_GLM_MTP=1 required, skipped");
         return;
     }
     ds4_session *live = NULL, *fresh = NULL;
     ds4_tokens prompt = {0};
     char err[192] = {0};
     int acc[8];
+    TEST_ASSERT(ds4_engine_mtp_draft_tokens(engine) == (int)(sizeof(acc) / sizeof(acc[0])));
     ds4_chat_begin(engine, &prompt);
     ds4_chat_append_message(engine, &prompt, "user",
                             "Write a Python function that returns the n-th Fibonacci number iteratively, "

@@ -2571,6 +2571,7 @@ typedef struct ds4_model {
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
     uint64_t file_size;
     bool non_routed_weights_locked;
+    bool qwen_mtp_sidecar_attached;
 
     uint32_t version;
     uint64_t n_kv;
@@ -3669,7 +3670,6 @@ static void model_attach_qwen_ngram_sidecar(ds4_model *m) {
  * whatever quantization the trunk uses. Its tensors are resident only: SSD
  * expert streaming reads the main file descriptor. */
 static ds4_model g_qwen_mtp_sidecar;
-static bool g_qwen_mtp_sidecar_attached;
 
 /* DS4_QWEN4_MTP_DRAFT_VOCAB with a sidecar block: the listed rows of the
  * output head, copied into anonymous pages right after the block so they are
@@ -3898,11 +3898,13 @@ static void model_attach_qwen_mtp_sidecar(ds4_model *m) {
         return;
     }
     const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
-    if (!path || !*path || (model_get_u32(m, "qwen4exp.nextn_predict_layers", &nextn) && nextn)) {
+    (void)model_get_u32(m, "qwen4exp.nextn_predict_layers", &nextn);
+    if (!path || !*path || nextn) {
         /* the file has its own MTP block (or runs without one) */
         uint64_t tail = model_map_qwen_hc_q8(m, target, (uint64_t)(hold_end - target));
         tail += model_map_qwen_draft_head(m, target + tail, (uint64_t)(hold_end - target) - tail);
-        tail += model_map_qwen_dflash(m, target + tail, (uint64_t)(hold_end - target) - tail);
+        tail += model_map_qwen_dflash(m, target + tail, (uint64_t)(hold_end - target) - tail,
+                                      nextn <= n_layer ? n_layer - nextn : 0u);
         if (target + tail < hold_end && munmap(target + tail, (size_t)(hold_end - target - tail)))
             ds4_die_errno("cannot release the reservation", "Qwen tail");
         if (tail) m->size = (uint64_t)(target - m->map) + tail;
@@ -3934,7 +3936,7 @@ static void model_attach_qwen_mtp_sidecar(ds4_model *m) {
         ds4_die_errno("cannot map the MTP block", path);
     uint64_t head_len = model_map_qwen_hc_q8(m, target + len, (uint64_t)(hold_end - target) - len);
     head_len += model_map_qwen_draft_head(m, target + len + head_len, (uint64_t)(hold_end - target) - len - head_len);
-    head_len += model_map_qwen_dflash(m, target + len + head_len, (uint64_t)(hold_end - target) - len - head_len);
+    head_len += model_map_qwen_dflash(m, target + len + head_len, (uint64_t)(hold_end - target) - len - head_len, n_layer);
     if (target + len + head_len < hold_end &&
         munmap(target + len + head_len, (size_t)(hold_end - target - len - head_len)))
         ds4_die_errno("cannot release the MTP reservation", path);
@@ -3951,7 +3953,7 @@ static void model_attach_qwen_mtp_sidecar(ds4_model *m) {
         if (d->bytes > m->max_tensor_bytes) m->max_tensor_bytes = d->bytes;
     }
     m->size = base + len + head_len;
-    g_qwen_mtp_sidecar_attached = true;
+    m->qwen_mtp_sidecar_attached = true;
     fprintf(stderr, "ds4: MTP block %s* from %s (%" PRIu64 " tensors, %.2f GiB)\n",
             prefix, path, count, (double)len / (1024.0 * 1024.0 * 1024.0));
 }
@@ -7804,7 +7806,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     /* upstream files carry no MTP block: trim the profile to the trunk */
     uint32_t nextn = 0;
     (void)model_get_u32(m, "qwen4exp.nextn_predict_layers", &nextn);
-    if (g_qwen_mtp_sidecar_attached) nextn = 1;
+    if (m->qwen_mtp_sidecar_attached) nextn = 1;
     if (nextn > DS4_N_NEXTN_PREDICT) {
         fprintf(stderr, "ds4: qwen4exp.nextn_predict_layers %u exceeds %u\n",
                 nextn, DS4_N_NEXTN_PREDICT);
@@ -7814,7 +7816,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     g_ds4_shape.n_nextn_predict = nextn;
 
     config_expect_u32("block_count",
-                      required_u32(m, "qwen4exp.block_count") + (g_qwen_mtp_sidecar_attached ? 1u : 0u),
+                      required_u32(m, "qwen4exp.block_count") + (m->qwen_mtp_sidecar_attached ? 1u : 0u),
                       DS4_N_LAYER);
     config_expect_u32("attention.head_count",
                       required_u32(m, "qwen4exp.attention.head_count"), DS4_N_HEAD);
@@ -7872,7 +7874,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
         uint64_t ratios[DS4_MAX_LAYER];
         uint32_t n = 0;
         config_read_qwen4_u64_array(m, "qwen4exp.attention.compress_ratios", ratios, DS4_MAX_LAYER, &n);
-        if (g_qwen_mtp_sidecar_attached && n + 1u == DS4_N_LAYER) ratios[n++] = 4u;
+        if (m->qwen_mtp_sidecar_attached && n + 1u == DS4_N_LAYER) ratios[n++] = 4u;
         if (n < DS4_N_LAYER) ds4_die("qwen4exp.attention.compress_ratios is shorter than the layer count");
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             const uint32_t expected = ds4_qwen4_layer_is_linear(il) ? 0u : 4u;
@@ -61386,9 +61388,8 @@ typedef struct ds4_qwen4_gpu_graph {
     float steer_attn_scale;
     float steer_ffn_scale;
     bool dump_prompt_rows;
-    /* DFlash2: the captured target rows of the current forward (the mean of
-     * the hc streams after each draft-read layer), one row of
-     * QWEN4_DFL_TARGETS * E floats per token, from g->pos at the call on. */
+    /* DFlash2 captures for the current forward, one row of
+     * QWEN4_DFL_NTARGET * E floats per token starting at dfl_base. */
     ds4_gpu_tensor *dfl_cap;
     uint32_t dfl_cap_rows;
     uint32_t dfl_base;
@@ -61698,7 +61699,7 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     g->cap_tokens = cap_tokens;
     g->k_blocks = DS4_N_INDEXER_TOP_K / 4u;
     /* a DFlash2 draft verifies up to eight rows */
-    g->n_logit_rows = getenv("DS4_QWEN_DFLASH") && getenv("DS4_QWEN_DFLASH")[0] ? 8u : mtp ? 3u : 1u;
+    g->n_logit_rows = g_qwen4_dfl.model ? QWEN4_DFL_ROWS : mtp ? 3u : 1u;
     g->n_block_cap = ctx_cap / 4u + 1u;
     static bool warned_ctx = false;
     if (!warned_ctx && g_qwen4_native_ctx && ctx_cap > g_qwen4_native_ctx && !g_qwen4_rope_yarn) {
@@ -63288,41 +63289,45 @@ static bool qwen4_layer_ffn_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m, cons
            qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, T);
 }
 
-/* DFlash2 draft: the target layers whose output it reads. */
-#define QWEN4_DFL_TARGETS 5u
-static const uint32_t qwen4_dfl_target_layers[QWEN4_DFL_TARGETS] = { 5u, 15u, 25u, 35u, 45u };
-
+/* DFlash2 capture slots follow the checkpoint's target layer order. */
 static int qwen4_dfl_slot(uint32_t il) {
-    for (uint32_t i = 0; i < QWEN4_DFL_TARGETS; i++) if (qwen4_dfl_target_layers[i] == il) return (int)i;
+    for (uint32_t i = 0; i < QWEN4_DFL_NTARGET; i++)
+        if (g_qwen4_dfl.shape.target_layers[i] == il) return (int)i;
     return -1;
 }
 
 static bool qwen4_dfl_dump_on(void) {
     static int on = -1;
-    if (on < 0) on = getenv("DS4_QWEN4_DFL_DUMP") != NULL;
-    return on > 0;
+    if (on < 0) {
+        on = getenv("DS4_QWEN4_DFL_DUMP") != NULL;
+        if (on && !g_qwen4_dfl.model)
+            fprintf(stderr, "ds4: DS4_QWEN4_DFL_DUMP requires a checkpoint in DS4_QWEN_DFLASH\n");
+    }
+    return on && g_qwen4_dfl.model;
 }
 
 /* Rows for up to `rows` tokens of one forward (a prefill pair holds two chunks). */
 static bool qwen4_dfl_ensure_cap(ds4_qwen4_gpu_graph *g, uint32_t rows) {
     if (g->dfl_cap && g->dfl_cap_rows >= rows) return true;
     ds4_gpu_tensor_free(g->dfl_cap);
-    g->dfl_cap = ds4_gpu_tensor_alloc((uint64_t)rows * QWEN4_DFL_TARGETS * DS4_N_EMBD * sizeof(float));
+    g->dfl_cap = ds4_gpu_tensor_alloc((uint64_t)rows * QWEN4_DFL_NTARGET * DS4_N_EMBD * sizeof(float));
     g->dfl_cap_rows = g->dfl_cap ? rows : 0;
     return g->dfl_cap != NULL;
 }
 
-static bool qwen4_dfl_capture_layer(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t pos0, uint32_t T) {
+static bool qwen4_dfl_capture_layer(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t pos0, uint32_t T,
+                                     bool mixed) {
     const int slot = qwen4_dfl_slot(il);
     if (slot < 0) return true;
     const uint32_t row = pos0 - g->dfl_base;
     if (!g->dfl_cap || row + T > g->dfl_cap_rows) return false;
-    return ds4_gpu_qwen4_dfl_stream_mean_tensor(g->dfl_cap, g->R, T, DS4_N_EMBD, DS4_N_HC, row,
-                                                QWEN4_DFL_TARGETS * DS4_N_EMBD, (uint32_t)slot * DS4_N_EMBD) != 0;
+    return ds4_gpu_qwen4_dfl_stream_mean_tensor(g->dfl_cap, mixed ? g->mixed : g->R, T, DS4_N_EMBD,
+                                                mixed ? 1u : DS4_N_HC, row,
+                                                QWEN4_DFL_NTARGET * DS4_N_EMBD, (uint32_t)slot * DS4_N_EMBD) != 0;
 }
 
 /* DS4_QWEN4_DFL_DUMP=path appends every forward's tokens with their
- * captured rows: (u32 pos, i32 token, QWEN4_DFL_TARGETS*E floats) each. */
+ * captured rows: (u32 pos, i32 token, QWEN4_DFL_NTARGET*E floats) each. */
 static void qwen4_dfl_dump(ds4_qwen4_gpu_graph *g, const int *tokens, uint32_t pos0, uint32_t T) {
     static FILE *fp;
     static int tried;
@@ -63332,7 +63337,7 @@ static void qwen4_dfl_dump(ds4_qwen4_gpu_graph *g, const int *tokens, uint32_t p
         if (path && path[0]) fp = fopen(path, "wb");
     }
     if (!fp || !g->dfl_cap) return;
-    const uint64_t width = (uint64_t)QWEN4_DFL_TARGETS * DS4_N_EMBD;
+    const uint64_t width = (uint64_t)QWEN4_DFL_NTARGET * DS4_N_EMBD;
     float *rows = xmalloc((size_t)(T * width * sizeof(float)));
     if (ds4_gpu_tensor_read(g->dfl_cap, 0, rows, T * width * sizeof(float))) {
         for (uint32_t t = 0; t < T; t++) {
@@ -63355,11 +63360,18 @@ static bool qwen4_layer_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
     qwen4_ane_set_moe_layer((int)il);
     bool ok = qwen4_graph_moe(g, m, l, il, T);   /* the reduce folds the combine in */
     qwen4_ane_set_moe_layer(-1);
-    if (ok && g->dfl_capture) ok = qwen4_dfl_capture_layer(g, il, pos0, T);
+    if (ok && g->dfl_capture && DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B)
+        ok = qwen4_dfl_capture_layer(g, il, pos0, T, false);
     if (ok && g->dump_prompt_rows)
         metal_graph_debug_dump_tensor("qwen_router", g->router, (uint64_t)T * DS4_N_EXPERT, il, pos0);
     if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
     return ok && qwen4_graph_apply_steering_ffn(g, il, T);
+}
+
+/* Qwen4-35B captures the next layer's mixed attention input for each id. */
+static bool qwen4_dfl_capture_mixed(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t pos0, uint32_t T) {
+    return !g->dfl_capture || DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || il == 0 ||
+           qwen4_dfl_capture_layer(g, il - 1u, pos0, T, true);
 }
 
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
@@ -63433,6 +63445,7 @@ static bool qwen4_graph_forward_tokens_once(ds4_qwen4_gpu_graph *g, const ds4_mo
         if (ds4_qwen4_layer_is_ple(il)) ok = qwen4_layer_ple(g, m, l, T);
         QWEN4_PROF(0);
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, T);
+        if (ok) ok = qwen4_dfl_capture_mixed(g, il, pos0, T);
         QWEN4_PROF(1);
         if (ok) ok = qwen4_layer_mixer(g, m, l, il, pos0, T);
         QWEN4_PROF(ds4_qwen4_layer_is_linear(il) ? 2 : 3);
@@ -63611,6 +63624,7 @@ static bool qwen4_pipe_front(ds4_qwen4_gpu_graph *g, const ds4_model *m, const d
     qwen4_pipe_enter(g, c);
     const bool ok = (!ds4_qwen4_layer_is_ple(il) || qwen4_layer_ple(g, m, l, c->T)) &&
         qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, c->T) &&
+        qwen4_dfl_capture_mixed(g, il, c->pos0, c->T) &&
         qwen4_ane_kick(g, m, l, il, c->T);
     c->kicked = g->ane_kicked;
     return ok;
@@ -64566,7 +64580,7 @@ static int generate_qwen4_metal_argmax(
             if (max_rows > g->cap_tokens) max_rows = g->cap_tokens;
             const uint32_t n = qwen4_dfl_cycle(g, model, weights, token, max_rows, rows, out, &st);
             if (!n) {
-                fprintf(stderr, "ds4: Qwen3.8 DFlash2 cycle failed at position %u\n", g->pos);
+                fprintf(stderr, "ds4: Qwen DFlash2 cycle failed at position %u\n", g->pos);
                 free(rows);
                 free(logits);
                 qwen4_graph_free(g);
@@ -67613,11 +67627,19 @@ bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
     return e && e->dspark_exact_sampling;
 }
 
+/* The --mtp switch enables session speculation for both Qwen drafters. */
+static bool qwen4_dfl_requested(const ds4_engine *e) {
+    if (!e->glm_mtp || e->backend != DS4_BACKEND_METAL || g_qwen4_dfl.model != &e->model) return false;
+    const char *env = getenv("DS4_QWEN4_DFL");
+    return !env || env[0] != '0';
+}
+
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     if (e && e->hy4 && e->hy4->draft) return (int)e->hy4->draft->rows;
 #endif
     if (e && ds4_model_is_qwen4()) {
+        if (qwen4_dfl_requested(e)) return QWEN4_DFL_ROWS;
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && e->backend != DS4_BACKEND_CPU ? 2 : 0;
     }
     if (e && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
@@ -77562,6 +77584,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
             bool spans_ok = false;
             if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 || ds4_model_is_qwen4()) {
                 spans_ok = weights_model_map_decode_static_spans(&e->weights, true, true, &spans);
+                if (spans_ok && g_qwen4_dfl.model == &e->model) {
+                    const uint64_t off = g_qwen4_dfl.map_offset;
+                    model_map_span_vec_append(&spans, off, off + g_qwen4_dfl.map_bytes, true);
+                }
             } else if (load_slice) {
                 if (e->ssd_streaming_static_decode_map) {
                     spans_ok = weights_model_map_decode_runtime_slice_spans(
@@ -78921,6 +78947,12 @@ void ds4_engine_close(ds4_engine *e) {
         free(e->hy4);
     }
 #endif
+    if (g_qwen4_dfl.model == &e->model) {
+#ifdef DS4_HAS_QWEN4_GPU
+        qwen4_dfl_runtime_free();
+#endif
+        memset(&g_qwen4_dfl, 0, sizeof(g_qwen4_dfl));
+    }
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();

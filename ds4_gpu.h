@@ -3679,16 +3679,16 @@ int ds4_gpu_qwen4_dfl_conv_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, 
                                   uint32_t rows, uint32_t n, uint32_t kind);
 int ds4_gpu_qwen4_dfl_qk_tensor(ds4_gpu_tensor *q, ds4_gpu_tensor *bk, ds4_gpu_tensor *bv, const ds4_gpu_tensor *qkv,
                                 const void *map, uint64_t size, uint64_t qn_off, uint64_t kn_off,
-                                uint32_t rows, uint32_t pos0, float theta);
+                                uint32_t rows, uint32_t pos0, float theta, uint32_t q_heads, uint32_t kv_heads);
 int ds4_gpu_qwen4_dfl_ctx_kv_tensor(ds4_gpu_tensor *ring_k, ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *kv,
                                     const void *map, uint64_t size, uint64_t kn_off,
-                                    uint32_t rows, uint32_t pos0, float theta);
+                                    uint32_t rows, uint32_t pos0, float theta, uint32_t kv_heads);
 int ds4_gpu_qwen4_dfl_attn_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *ring_k,
                                   const ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *bk, const ds4_gpu_tensor *bv,
-                                  uint32_t rows, uint32_t n, uint32_t lo);
+                                  uint32_t rows, uint32_t n, uint32_t lo, uint32_t q_heads, uint32_t kv_heads, bool causal);
 int ds4_gpu_qwen4_dfl_attn_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *ring_k,
                                         const ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *bk, const ds4_gpu_tensor *bv,
-                                        ds4_gpu_tensor *part, uint32_t rows, uint32_t n, uint32_t lo);
+                                        ds4_gpu_tensor *part, uint32_t rows, uint32_t n, uint32_t lo, uint32_t q_heads, uint32_t kv_heads, bool causal);
 int ds4_gpu_qwen4_dfl_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *g, const ds4_gpu_tensor *u, uint32_t n);
 int ds4_gpu_qwen4_dfl_stream_mean_tensor(
         ds4_gpu_tensor *dst, const ds4_gpu_tensor *R, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc,

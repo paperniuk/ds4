@@ -1,7 +1,7 @@
-/* DFlash2 block drafter for Qwen3.8-Flash-Next: its context ring and one
+/* DFlash2 block drafter for Qwen: its context ring and one
  * draft pass.  Included by ds4.c after the Qwen graph helpers.
  *
- * The target captures the outputs of layers 5/15/25/35/45 (graph dfl_cap).
+ * The target captures the configured trunk layers (graph dfl_cap).
  * A committed position's capture becomes, per draft layer, a key and value
  * in a ring of 2048 slots.  A draft pass runs eight rows at positions
  * n..n+7 (the anchor token, then mask tokens) through five layers whose
@@ -13,14 +13,8 @@
 
 #include <dispatch/dispatch.h>
 
-#define QWEN4_DFL_ROWS 8u
 #define QWEN4_DFL_SCRATCH 32u          /* the Q8 batch products want 32 rows */
-#define QWEN4_DFL_WIN 2048u
-#define QWEN4_DFL_TOPK 16u
-#define QWEN4_DFL_THETA 10000.0f
-#define QWEN4_DFL_EPS 1e-6f
 #define QWEN4_DFL_DRAFT (QWEN4_DFL_ROWS - 1u)
-#define QWEN4_DFL_CAPW (QWEN4_DFL_NTARGET * QWEN4_DFL_HIDDEN)
 
 typedef struct {
     int tok[QWEN4_DFL_DRAFT];          /* proposals for positions n+1.. */
@@ -50,16 +44,38 @@ typedef struct {
 
 static qwen4_dfl_runtime g_qwen4_dfl_rt;
 
+static void qwen4_dfl_runtime_free(void) {
+    qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
+    for (uint32_t l = 0; l < QWEN4_DFL_LAYERS; l++) {
+        ds4_gpu_tensor_free(rt->ring_k[l]);
+        ds4_gpu_tensor_free(rt->ring_v[l]);
+    }
+    ds4_gpu_tensor *scratch[] = {
+        rt->h, rt->xn, rt->dyn, rt->c, rt->qkv, rt->q, rt->bk, rt->bv, rt->att, rt->o, rt->h1,
+        rt->gt, rt->up, rt->act, rt->mm, rt->fh, rt->logits, rt->sel,
+        rt->cin, rt->fco, rt->cn, rt->kv, rt->part,
+    };
+    for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) ds4_gpu_tensor_free(scratch[i]);
+    free(rt->mask_row);
+    free(rt->rows);
+    memset(rt, 0, sizeof(*rt));
+}
+
 static ds4_gpu_tensor *qwen4_dfl_alloc_rows(uint32_t rows, uint32_t width) {
     return ds4_gpu_tensor_alloc((uint64_t)rows * width * sizeof(float));
 }
 
 static bool qwen4_dfl_runtime_init(const ds4_model *m, const ds4_weights *w) {
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
+    const qwen4_dfl_shape *s = &g_qwen4_dfl.shape;
+    if (g_qwen4_dfl.model != m) return false;
+    if (s->hidden != DS4_N_EMBD || s->vocab != DS4_N_VOCAB) {
+        fprintf(stderr, "ds4: DFlash2 hidden width or vocabulary does not match the target\n");
+        return false;
+    }
     if (rt->ready) return true;
-    if (!g_qwen4_dfl.loaded || g_qwen4_dfl.vocab != DS4_N_VOCAB) return false;
-    const uint32_t S = QWEN4_DFL_SCRATCH, E = QWEN4_DFL_HIDDEN;
-    const uint64_t ring = (uint64_t)QWEN4_DFL_KVDIM * QWEN4_DFL_WIN;
+    const uint32_t S = QWEN4_DFL_SCRATCH, E = s->hidden;
+    const uint64_t ring = (uint64_t)s->kv_dim * QWEN4_DFL_WIN;
     bool ok = true;
     for (uint32_t l = 0; l < QWEN4_DFL_LAYERS && ok; l++) {
         rt->ring_k[l] = ds4_gpu_tensor_alloc(ring * sizeof(float));
@@ -69,21 +85,21 @@ static bool qwen4_dfl_runtime_init(const ds4_model *m, const ds4_weights *w) {
     }
     if (ok) {
         rt->h = qwen4_dfl_alloc_rows(S, E);    rt->xn = qwen4_dfl_alloc_rows(S, E);
-        rt->dyn = qwen4_dfl_alloc_rows(S, QWEN4_DFL_DYN);
-        rt->c = qwen4_dfl_alloc_rows(S, E);    rt->qkv = qwen4_dfl_alloc_rows(S, QWEN4_DFL_QKV);
-        rt->q = qwen4_dfl_alloc_rows(S, QWEN4_DFL_QDIM);
-        rt->bk = qwen4_dfl_alloc_rows(S, QWEN4_DFL_KVDIM); rt->bv = qwen4_dfl_alloc_rows(S, QWEN4_DFL_KVDIM);
-        rt->att = qwen4_dfl_alloc_rows(S, QWEN4_DFL_QDIM);
+        rt->dyn = qwen4_dfl_alloc_rows(S, s->dyn);
+        rt->c = qwen4_dfl_alloc_rows(S, E);    rt->qkv = qwen4_dfl_alloc_rows(S, s->qkv);
+        rt->q = qwen4_dfl_alloc_rows(S, s->q_dim);
+        rt->bk = qwen4_dfl_alloc_rows(S, s->kv_dim); rt->bv = qwen4_dfl_alloc_rows(S, s->kv_dim);
+        rt->att = qwen4_dfl_alloc_rows(S, s->q_dim);
         rt->o = qwen4_dfl_alloc_rows(S, E);    rt->h1 = qwen4_dfl_alloc_rows(S, E);
-        rt->gt = qwen4_dfl_alloc_rows(S, QWEN4_DFL_FF); rt->up = qwen4_dfl_alloc_rows(S, QWEN4_DFL_FF);
-        rt->act = qwen4_dfl_alloc_rows(S, QWEN4_DFL_FF);
+        rt->gt = qwen4_dfl_alloc_rows(S, s->ff); rt->up = qwen4_dfl_alloc_rows(S, s->ff);
+        rt->act = qwen4_dfl_alloc_rows(S, s->ff);
         rt->mm = qwen4_dfl_alloc_rows(S, E);   rt->fh = qwen4_dfl_alloc_rows(S, E);
         rt->logits = qwen4_dfl_alloc_rows(S, (uint32_t)DS4_N_VOCAB);
         rt->sel = qwen4_dfl_alloc_rows(S, QWEN4_DFL_RANK);
-        rt->cin = qwen4_dfl_alloc_rows(S, QWEN4_DFL_CAPW);
+        rt->cin = qwen4_dfl_alloc_rows(S, QWEN4_DFL_NTARGET * E);
         rt->fco = qwen4_dfl_alloc_rows(S, E);  rt->cn = qwen4_dfl_alloc_rows(S, E);
-        rt->kv = qwen4_dfl_alloc_rows(S, 2u * QWEN4_DFL_KVDIM);
-        rt->part = ds4_gpu_tensor_alloc(8ull * 32u * 32u * 130u * sizeof(float));
+        rt->kv = qwen4_dfl_alloc_rows(S, 2u * s->kv_dim);
+        rt->part = ds4_gpu_tensor_alloc((uint64_t)s->q_heads * QWEN4_DFL_ROWS * 32u * (QWEN4_DFL_HD + 2u) * sizeof(float));
         rt->mask_row = malloc((size_t)E * sizeof(float));
         rt->rows = malloc((size_t)QWEN4_DFL_ROWS * E * sizeof(float));
         ok = rt->h && rt->xn && rt->dyn && rt->c && rt->qkv && rt->q && rt->bk && rt->bv && rt->att &&
@@ -95,6 +111,7 @@ static bool qwen4_dfl_runtime_init(const ds4_model *m, const ds4_weights *w) {
                 w->output->dim[0], w->output->dim[1]);
     if (!ok) {
         fprintf(stderr, "ds4: DFlash2 draft: out of memory for its buffers\n");
+        qwen4_dfl_runtime_free();
         return false;
     }
     qwen4_ref_row(m, w->token_embd, QWEN4_DFL_MASK_TOKEN, rt->mask_row);
@@ -109,25 +126,26 @@ static bool qwen4_dfl_commit(const ds4_model *m, const ds4_gpu_tensor *src, uint
                              uint32_t pos0, uint32_t n) {
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
     const qwen4_dfl_weights *W = &g_qwen4_dfl;
+    const qwen4_dfl_shape *s = &W->shape;
     if (!rt->ready || pos0 != rt->ctx_n) return false;
     /* positions a full window behind the end are never read again */
     if (n > QWEN4_DFL_WIN) {
         const uint32_t skip = n - QWEN4_DFL_WIN;
         src_row += skip; pos0 += skip; n -= skip;
     }
-    const uint64_t row_bytes = (uint64_t)QWEN4_DFL_CAPW * sizeof(float);
+    const uint64_t row_bytes = (uint64_t)QWEN4_DFL_NTARGET * s->hidden * sizeof(float);
     bool ok = true;
     for (uint32_t i = 0; i < n && ok; i += QWEN4_DFL_SCRATCH) {
         const uint32_t k = n - i < QWEN4_DFL_SCRATCH ? n - i : QWEN4_DFL_SCRATCH;
         ok = ds4_gpu_tensor_copy(rt->cin, 0, src, (uint64_t)(src_row + i) * row_bytes, (uint64_t)k * row_bytes) &&
              qwen4_gemv(rt->fco, m, &W->fc, rt->cin, k) &&
              ds4_gpu_qwen4_dfl_rms_tensor(rt->cn, rt->fco, m->map, m->size, W->hidden_norm.abs_offset,
-                                          k, QWEN4_DFL_HIDDEN, QWEN4_DFL_EPS);
+                                          k, s->hidden, QWEN4_DFL_EPS);
         for (uint32_t l = 0; l < QWEN4_DFL_LAYERS && ok; l++) {
             const qwen4_dfl_layer *L = &W->layer[l];
             ok = qwen4_gemv(rt->kv, m, &L->kv, rt->cn, k) &&
                  ds4_gpu_qwen4_dfl_ctx_kv_tensor(rt->ring_k[l], rt->ring_v[l], rt->kv, m->map, m->size,
-                                                 L->k_norm.abs_offset, k, pos0 + i, QWEN4_DFL_THETA);
+                                                 L->k_norm.abs_offset, k, pos0 + i, s->theta, s->kv_heads);
         }
     }
     if (ok) rt->ctx_n = pos0 + n;
@@ -186,24 +204,26 @@ static bool qwen4_dfl_ring_forward(ds4_qwen4_gpu_graph *g, const ds4_model *m, c
 /* DS4_QWEN4_DFL_ATTN_OLD=1: the per (row, head pair) attention kernel. */
 static bool qwen4_dfl_attention(uint32_t l, uint32_t n) {
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
+    const qwen4_dfl_shape *s = &g_qwen4_dfl.shape;
     static int old = -1;
     if (old < 0) old = getenv("DS4_QWEN4_DFL_ATTN_OLD") != NULL;
     return old ? ds4_gpu_qwen4_dfl_attn_tensor(rt->att, rt->q, rt->ring_k[l], rt->ring_v[l], rt->bk, rt->bv,
-                                               QWEN4_DFL_ROWS, n, rt->lo)
+                                               QWEN4_DFL_ROWS, n, rt->lo, s->q_heads, s->kv_heads, s->causal)
                : ds4_gpu_qwen4_dfl_attn_split_tensor(rt->att, rt->q, rt->ring_k[l], rt->ring_v[l], rt->bk, rt->bv,
-                                                     rt->part, QWEN4_DFL_ROWS, n, rt->lo);
+                                                     rt->part, QWEN4_DFL_ROWS, n, rt->lo, s->q_heads, s->kv_heads, s->causal);
 }
 
 static bool qwen4_dfl_layer_pass(const ds4_model *m, const qwen4_dfl_layer *L, uint32_t l, uint32_t n) {
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
-    const uint32_t R = QWEN4_DFL_ROWS, E = QWEN4_DFL_HIDDEN;
+    const qwen4_dfl_shape *s = &g_qwen4_dfl.shape;
+    const uint32_t R = QWEN4_DFL_ROWS, E = s->hidden;
     return ds4_gpu_qwen4_dfl_rms_tensor(rt->xn, rt->h, m->map, m->size, L->in_norm.abs_offset, R, E, QWEN4_DFL_EPS) &&
            qwen4_gemv(rt->dyn, m, &L->attn_dyn, rt->xn, R) &&
            ds4_gpu_qwen4_dfl_conv_tensor(rt->c, rt->xn, rt->dyn, m->map, m->size, L->attn_base.abs_offset,
                                          NULL, R, E, 0u) &&
            qwen4_gemv(rt->qkv, m, &L->qkv, rt->c, R) &&
            ds4_gpu_qwen4_dfl_qk_tensor(rt->q, rt->bk, rt->bv, rt->qkv, m->map, m->size, L->q_norm.abs_offset,
-                                       L->k_norm.abs_offset, R, n, QWEN4_DFL_THETA) &&
+                                       L->k_norm.abs_offset, R, n, s->theta, s->q_heads, s->kv_heads) &&
            qwen4_dfl_attention(l, n) &&
            qwen4_gemv(rt->o, m, &L->o, rt->att, R) &&
            ds4_gpu_qwen4_dfl_conv_tensor(rt->h1, rt->o, rt->dyn, m->map, m->size, L->attn_base.abs_offset,
@@ -214,7 +234,7 @@ static bool qwen4_dfl_layer_pass(const ds4_model *m, const qwen4_dfl_layer *L, u
                                          NULL, R, E, 0u) &&
            qwen4_gemv(rt->gt, m, &L->gate, rt->c, R) &&
            qwen4_gemv(rt->up, m, &L->up, rt->c, R) &&
-           ds4_gpu_qwen4_dfl_swiglu_tensor(rt->act, rt->gt, rt->up, R * QWEN4_DFL_FF) &&
+           ds4_gpu_qwen4_dfl_swiglu_tensor(rt->act, rt->gt, rt->up, R * s->ff) &&
            qwen4_gemv(rt->mm, m, &L->down, rt->act, R) &&
            ds4_gpu_qwen4_dfl_conv_tensor(rt->h, rt->mm, rt->dyn, m->map, m->size, L->mlp_base.abs_offset,
                                          rt->h1, R, E, 1u);
@@ -259,7 +279,8 @@ static bool qwen4_dfl_draft(const ds4_model *m, const ds4_weights *w, int anchor
                             float temp, uint64_t *rng, qwen4_dfl_proposal *out) {
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
     const qwen4_dfl_weights *W = &g_qwen4_dfl;
-    const uint32_t R = QWEN4_DFL_ROWS, E = QWEN4_DFL_HIDDEN;
+    const qwen4_dfl_shape *s = &W->shape;
+    const uint32_t R = QWEN4_DFL_ROWS, E = s->hidden;
     if (!rt->ready || rt->ctx_n != n || anchor < 0 || anchor >= (int)DS4_N_VOCAB) return false;
     const double t0 = now_sec();
     qwen4_ref_row(m, w->token_embd, (uint64_t)anchor, rt->rows);
@@ -562,7 +583,7 @@ static void qwen4_dfl_report(const qwen4_dfl_stats *st) {
 static void qwen4_dfl_bench(const ds4_model *m, const ds4_weights *w, uint32_t n) {
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
     const qwen4_dfl_layer *L = &g_qwen4_dfl.layer[0];
-    const uint32_t R = QWEN4_DFL_ROWS, E = QWEN4_DFL_HIDDEN;
+    const uint32_t R = QWEN4_DFL_ROWS, E = g_qwen4_dfl.shape.hidden;
     const int reps = 20;
     for (int k = 0; k < 14; k++) {
         bool ok = glm_graph_begin_commands_if_needed() && ds4_gpu_end_commands();
@@ -611,21 +632,27 @@ static int qwen4_dfl_selftest(const ds4_model *m, const ds4_weights *w, const ch
     }
     FILE *fp = fopen(path, "rb");
     if (!fp) { fprintf(stderr, "ds4: DFlash2 selftest: %s: %s\n", path, strerror(errno)); return 1; }
-    const uint64_t rec = 8u + (uint64_t)QWEN4_DFL_CAPW * sizeof(float);
+    const uint64_t width = (uint64_t)QWEN4_DFL_NTARGET * g_qwen4_dfl.shape.hidden;
+    const uint64_t rec = 8u + width * sizeof(float);
     fseek(fp, 0, SEEK_END);
     const uint64_t N = (uint64_t)ftell(fp) / rec;
     fseek(fp, 0, SEEK_SET);
     int *tok = malloc(N * sizeof(int));
-    ds4_gpu_tensor *cap = ds4_gpu_tensor_alloc(N * QWEN4_DFL_CAPW * sizeof(float));
+    ds4_gpu_tensor *cap = ds4_gpu_tensor_alloc(N * width * sizeof(float));
     float *dst = cap ? ds4_gpu_tensor_contents(cap) : NULL;
     bool ok = tok && dst && qwen4_dfl_runtime_init(m, w);
     for (uint64_t i = 0; i < N && ok; i++) {
         uint32_t pos;
         ok = fread(&pos, 4, 1, fp) == 1 && fread(&tok[i], 4, 1, fp) == 1 &&
-             fread(dst + i * QWEN4_DFL_CAPW, sizeof(float), QWEN4_DFL_CAPW, fp) == QWEN4_DFL_CAPW && pos == i;
+             fread(dst + i * width, sizeof(float), width, fp) == width && pos == i;
     }
     fclose(fp);
-    if (!ok) { fprintf(stderr, "ds4: DFlash2 selftest: bad dump or init\n"); return 1; }
+    if (!ok) {
+        fprintf(stderr, "ds4: DFlash2 selftest: bad dump or init\n");
+        free(tok);
+        ds4_gpu_tensor_free(cap);
+        return 1;
+    }
     if (start + count + QWEN4_DFL_ROWS > N) count = N > start + QWEN4_DFL_ROWS ? (uint32_t)(N - start - QWEN4_DFL_ROWS) : 0;
     qwen4_dfl_runtime *rt = &g_qwen4_dfl_rt;
     uint64_t hist[QWEN4_DFL_ROWS] = {0}, acc_sum = 0, raw_sum = 0;

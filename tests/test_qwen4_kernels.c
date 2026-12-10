@@ -5314,6 +5314,23 @@ static void test_batch_mm_q8(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_
         free(pb); free(pa); ds4_gpu_tensor_free(gs);
     }
     require_ok(ds4_gpu_qwen4_matmul_q8_0_tensor(gmv, a->base, a->size, off, in_dim, rows, gx, T), "batch mm q8 matvec");
+    if (T == 8u) {
+        /* K split inside the threadgroup: against the CPU reference at every
+         * width up to eight, rows past n_tokens left untouched */
+        for (uint32_t n = 1; n <= 8u; n++) {
+            float *sent = malloc(8ull * rows * sizeof(float));
+            for (uint64_t i = 0; i < 8ull * rows; i++) sent[i] = 1234.5f;
+            ds4_gpu_tensor *gk = upload(sent, 8ull * rows);
+            require_ok(ds4_gpu_qwen4_batch_mm_q8_ksplit_tensor(gk, gx, a->base, a->size, off, n, in_dim, rows),
+                       "batch mm q8 ksplit");
+            char kname[96];
+            snprintf(kname, sizeof(kname), "batch mm q8 ksplit %ux%u T=%u", rows, in_dim, n);
+            check_tensor(kname, gk, ref, (uint64_t)n * rows, 3e-5);
+            float *pk = download(gk, 8ull * rows);
+            for (uint64_t i = (uint64_t)n * rows; i < 8ull * rows; i++) require_ok(pk[i] == 1234.5f, "batch mm q8 ksplit tail untouched");
+            free(pk); free(sent); ds4_gpu_tensor_free(gk);
+        }
+    }
     char name[96];
     snprintf(name, sizeof(name), "batch mm q8 %ux%u T=%u", rows, in_dim, T);
     check_tensor(name, gout, ref, (uint64_t)T * rows, 3e-5);
@@ -5805,6 +5822,7 @@ int main(void) {
 #endif
 #ifdef __APPLE__
     test_batch_mm_q8(&arena, 2560, 128, 8);
+    test_batch_mm_q8(&arena, 2048, 4096, 8);   /* four-simdgroup K split */
     {
         static const uint32_t narrow[][2] = { { 2048, 32 }, { 8192, 256 }, { 2048, 512 }, { 512, 64 } };
         for (uint32_t i = 0; i < sizeof(narrow) / sizeof(narrow[0]); i++)

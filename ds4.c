@@ -62012,6 +62012,15 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
          * rows both buffers hold, computed and ignored.  Past sixteen rows
          * the second half is a second product on views of both. */
         const uint32_t first = n_tok <= 8u ? 8u : 16u;
+        /* Qwen4-35B-A3B: up to eight rows split K inside the threadgroup
+         * (no reduce pass); DS4_QWEN4_NO_KSPLIT_MM=1 keeps the other GEMM. */
+        static int ksplit_on = -1;
+        if (ksplit_on < 0) ksplit_on = getenv("DS4_QWEN4_NO_KSPLIT_MM") == NULL;
+        if (ksplit_on && first == 8u && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+            rc = ds4_gpu_qwen4_batch_mm_q8_ksplit_tensor(out, x, m->map, m->size, w->abs_offset, n_tok,
+                                                         (uint32_t)in_dim, (uint32_t)out_dim);
+            if (rc) return true;
+        }
         rc = ds4_gpu_qwen4_batch_mm_q8_tensor(out, x, m->map, m->size, w->abs_offset, first,
                                               (uint32_t)in_dim, (uint32_t)out_dim);
         if (rc && n_tok > 16u) {

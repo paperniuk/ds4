@@ -51987,6 +51987,8 @@ enum {
     QWEN4_K_BATCH_MM_Q8_T2,
     QWEN4_K_BATCH_MM_Q8_D1,
     QWEN4_K_BATCH_MM_Q8_D2,
+    QWEN4_K_BATCH_MM_Q8_K4,
+    QWEN4_K_BATCH_MM_Q8_K8,
     QWEN4_K_Q8_NARROW8_R2S2,
     QWEN4_K_Q8_NARROW8_R2S8,
     QWEN4_K_BATCH_MM_KQ_11,
@@ -52212,6 +52214,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_batch_mm_q8_t2",
     "kernel_qwen4_batch_mm_q8_d1",
     "kernel_qwen4_batch_mm_q8_d2",
+    "kernel_qwen4_batch_mm_q8_k4",
+    "kernel_qwen4_batch_mm_q8_k8",
     "kernel_qwen4_q8_narrow8_r2_s2",
     "kernel_qwen4_q8_narrow8_r2_s8",
     "kernel_qwen4_batch_mm_kq_11",
@@ -55909,6 +55913,30 @@ int ds4_gpu_qwen4_batch_mm_q8_tensor(
     const uint64_t n = (uint64_t)n_tokens * out_rows;
     return qwen4_dispatch(QWEN4_K_DENSE_MM_REDUCE, &args, sizeof(args), br, 2,
                           MTLSizeMake((NSUInteger)((n + 255) / 256), 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+/* Batch GEMM of up to eight rows with K split inside the threadgroup
+ * (kernel_qwen4_batch_mm_q8_ksplit).  x holds eight rows; out needs only
+ * n_tokens.  Eight simdgroups below 4096 output rows, four from there (M1
+ * Max, Qwen4-35B-A3B 8-row verify: wide projections 10.1 -> 8.3 ms). */
+int ds4_gpu_qwen4_batch_mm_q8_ksplit_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    if (n_tokens == 0u || n_tokens > 8u || in_dim == 0u || (in_dim % 32u) != 0 || (out_rows % 32u) != 0) return 0;
+    const uint32_t row_bytes = (in_dim / 32u) * 34u;
+    const uint32_t nsg = out_rows < 4096u ? 8u : 4u;
+    struct { uint32_t n_tokens, in_dim, out_rows, weight_type, row_bytes, n_split, pad1, pad2; } args =
+        { n_tokens, in_dim, out_rows, 8u, row_bytes, nsg, 0, 0 };
+    qwen4_bind b[3];
+    if (!qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)row_bytes * out_rows, "batch mm weight") ||
+        !qwen4_bind_tensor(&b[1], x, 8ull * in_dim * sizeof(float), "batch mm input") ||
+        !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "batch mm output")) {
+        return 0;
+    }
+    return qwen4_dispatch(nsg == 8u ? QWEN4_K_BATCH_MM_Q8_K8 : QWEN4_K_BATCH_MM_Q8_K4, &args, sizeof(args), b, 3,
+                          MTLSizeMake(out_rows / 32u, 1, 1), MTLSizeMake(nsg * 32u, 1, 1),
+                          (NSUInteger)nsg * 256u * sizeof(float));
 }
 
 /* Verify batches of up to eight rows on narrow Q8_0 projections

@@ -8285,6 +8285,82 @@ kernel void kernel_qwen4_batch_mm_q8_direct(
     }
 }
 
+/* Batch GEMM for up to eight rows whose NSG simdgroups split K inside the
+ * threadgroup and sum their partials in threadgroup memory, in simdgroup
+ * order, instead of a K split across threadgroups plus a reduce pass.  Each
+ * simdgroup covers the threadgroup's 32 weight rows (four 8-row fragments
+ * built from the Q8_0 bytes as in kernel_qwen4_batch_mm_q8_direct) over
+ * its share of K.  Only rows t < n_tokens are stored; x holds eight rows. */
+template <uint NSG>
+kernel void kernel_qwen4_batch_mm_q8_ksplit(
+        constant ds4_metal_args_qwen4_dense_mm & args,
+        device const char  *w,
+        device const float *x,
+        device float       *out,
+        threadgroup float  *red [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint NI = 4u;
+    constexpr uint TILE = NI * 64u;
+    const uint row0 = tgpig.x * (NI * 8u);
+    simdgroup_float8x8 C[NI];
+#pragma unroll
+    for (uint i = 0; i < NI; i++) C[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const ushort qid = tiisg / 4u;
+    const ushort fm = (qid & 4u) + ((tiisg / 2u) % 4u);
+    const ushort fn = (qid & 2u) * 2u + (tiisg % 2u) * 2u;
+    device const char *rows[NI];
+#pragma unroll
+    for (uint i = 0; i < NI; i++) rows[i] = w + (uint64_t)(row0 + i * 8u + fm) * args.row_bytes;
+    const uint nk = args.in_dim / QWEN4_BMM_K;
+    const uint kb_lo = (uint)(((uint64_t)sgitg * nk) / NSG);
+    const uint kb_hi = (uint)(((uint64_t)(sgitg + 1u) * nk) / NSG);
+    for (uint kb = kb_lo; kb < kb_hi; kb++) {
+        float d[NI];
+        ushort q[NI][4];
+#pragma unroll
+        for (uint i = 0; i < NI; i++) {
+            device const char *blk = rows[i] + (uint64_t)kb * 34u;
+            d[i] = (float)(*(device const half *)blk);
+#pragma unroll
+            for (uint ks = 0; ks < 4; ks++) q[i][ks] = *(device const ushort *)(blk + 2u + ks * 8u + fn);
+        }
+#pragma unroll
+        for (uint ks = 0; ks < 4; ks++) {
+            simdgroup_float8x8 b;
+            simdgroup_load(b, x + kb * QWEN4_BMM_K + ks * 8, args.in_dim, 0, true);
+#pragma unroll
+            for (uint i = 0; i < NI; i++) {
+                simdgroup_float8x8 a;
+                const ushort u = q[i][ks];
+                a.thread_elements()[0] = ((float)(int8_t)(u & 0xFFu)) * d[i];
+                a.thread_elements()[1] = ((float)(int8_t)(u >> 8)) * d[i];
+                simdgroup_multiply_accumulate(C[i], a, b, C[i]);
+            }
+        }
+    }
+    /* red[s][t][r]: simdgroup s's partial for token t, tile row r */
+#pragma unroll
+    for (uint i = 0; i < NI; i++) simdgroup_store(C[i], red + sgitg * TILE + i * 8u, NI * 8u, 0, true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tiitg; e < TILE; e += NSG * 32u) {
+        float acc = 0.0f;
+#pragma unroll
+        for (uint s = 0; s < NSG; s++) acc += red[s * TILE + e];
+        const uint t = e / (NI * 8u), r = e % (NI * 8u);
+        if (t < args.n_tokens) out[(uint64_t)t * args.out_rows + row0 + r] = acc;
+    }
+}
+
+template [[host_name("kernel_qwen4_batch_mm_q8_k4")]]
+kernel void kernel_qwen4_batch_mm_q8_ksplit<4>(constant ds4_metal_args_qwen4_dense_mm &, device const char *,
+        device const float *, device float *, threadgroup float *, uint3, ushort, ushort, ushort);
+template [[host_name("kernel_qwen4_batch_mm_q8_k8")]]
+kernel void kernel_qwen4_batch_mm_q8_ksplit<8>(constant ds4_metal_args_qwen4_dense_mm &, device const char *,
+        device const float *, device float *, threadgroup float *, uint3, ushort, ushort, ushort);
+
 template [[host_name("kernel_qwen4_batch_mm_q8_d1")]]
 kernel void kernel_qwen4_batch_mm_q8_direct<1>(constant ds4_metal_args_qwen4_dense_mm &, device const char *,
         device const float *, device float *, uint3, ushort, ushort);

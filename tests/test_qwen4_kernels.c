@@ -5085,7 +5085,16 @@ static void test_batch_mm_q8(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_
         }
     ds4_gpu_tensor *gx = upload(x, (uint64_t)T * in_dim);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * rows), *gmv = upload(NULL, (uint64_t)T * rows);
-    require_ok(ds4_gpu_qwen4_batch_mm_q8_tensor(gout, gx, a->base, a->size, off, T, in_dim, rows), "batch mm q8");
+    require_ok(ds4_gpu_qwen4_batch_mm_q8_tensor(gout, gx, a->base, a->size, off, T, in_dim, rows, false), "batch mm q8");
+    if (T == 8u) {
+        /* the prefetching variant is the same arithmetic */
+        ds4_gpu_tensor *gp = upload(NULL, (uint64_t)T * rows);
+        require_ok(ds4_gpu_qwen4_batch_mm_q8_tensor(gp, gx, a->base, a->size, off, T, in_dim, rows, true), "batch mm q8 prefetch");
+        float *pa = download(gout, (uint64_t)T * rows), *pb = download(gp, (uint64_t)T * rows);
+        require_ok(memcmp(pa, pb, (uint64_t)T * rows * sizeof(float)) == 0, "batch mm q8 prefetch byte-exact");
+        printf("  batch mm q8 %ux%u T=8: prefetch variant byte-exact\n", rows, in_dim);
+        free(pb); free(pa); ds4_gpu_tensor_free(gp);
+    }
     require_ok(ds4_gpu_qwen4_matmul_q8_0_tensor(gmv, a->base, a->size, off, in_dim, rows, gx, T), "batch mm q8 matvec");
     char name[96];
     snprintf(name, sizeof(name), "batch mm q8 %ux%u T=%u", rows, in_dim, T);

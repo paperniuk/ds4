@@ -8082,7 +8082,7 @@ kernel void kernel_qwen4_dense_mm_reduce(
  * on each other.  Grid (rows/128, 1, n_split): a k-split writes its plane of
  * partials for kernel_qwen4_dense_mm_reduce.  The sums are fp32 in another
  * order than the matvec's. */
-template <uint NTT>   /* token tiles of 8: 1 or 2 */
+template <uint NTT, bool PIPE>   /* token tiles of 8: 1 or 2; PIPE: prefetch the next block */
 kernel void kernel_qwen4_batch_mm_q8(
         constant ds4_metal_args_qwen4_dense_mm & args,
         device const char  *w,          /* [out_rows] q8_0 rows */
@@ -8108,15 +8108,41 @@ kernel void kernel_qwen4_batch_mm_q8(
     const uint nsplit = args.n_split ? args.n_split : 1u;
     const uint kb_lo = (uint)(((uint64_t)tgpig.z * nk) / nsplit);
     const uint kb_hi = (uint)(((uint64_t)(tgpig.z + 1u) * nk) / nsplit);
+    /* PIPE: the next block's bytes load while this one is dequantized and
+     * multiplied (Qwen4-35B-A3B).  Same arithmetic as loading in place. */
+    ushort qn[16];
+    half dn = 0.0h;
+    if (PIPE && kb_lo < kb_hi) {
+        device const char *blk = row + (uint64_t)kb_lo * 34u;
+        dn = *(device const half *)blk;
+        device const ushort *qs16 = (device const ushort *)(blk + 2);
+#pragma unroll
+        for (uint i = 0; i < 16; i++) qn[i] = qs16[i];
+    }
     for (uint kb = kb_lo; kb < kb_hi; kb++) {
         {
-            device const char *blk = row + (uint64_t)kb * 34u;
-            const float d = (float)(*(device const half *)blk);
-            device const ushort *qs16 = (device const ushort *)(blk + 2);
+            if (!PIPE) {
+                device const char *blk = row + (uint64_t)kb * 34u;
+                dn = *(device const half *)blk;
+                device const ushort *qs16 = (device const ushort *)(blk + 2);
+#pragma unroll
+                for (uint i = 0; i < 16; i++) qn[i] = qs16[i];
+            }
+            const float d = (float)dn;
+            ushort qc[16];
+#pragma unroll
+            for (uint i = 0; i < 16; i++) qc[i] = qn[i];
+            if (PIPE && kb + 1u < kb_hi) {
+                device const char *blk = row + (uint64_t)(kb + 1u) * 34u;
+                dn = *(device const half *)blk;
+                device const ushort *qs16 = (device const ushort *)(blk + 2);
+#pragma unroll
+                for (uint i = 0; i < 16; i++) qn[i] = qs16[i];
+            }
             threadgroup float *dst = A + tiisg * QWEN4_BMM_KS;
 #pragma unroll
             for (uint i = 0; i < 16; i++) {
-                const ushort u = qs16[i];
+                const ushort u = qc[i];
                 dst[2 * i] = ((float)(int8_t)(u & 0xFFu)) * d;
                 dst[2 * i + 1] = ((float)(int8_t)(u >> 8)) * d;
             }
@@ -8149,12 +8175,13 @@ kernel void kernel_qwen4_batch_mm_q8(
     }
 }
 
-#define QWEN4_BATCH_MM_INSTANCE(NTT_) \
-template [[host_name("kernel_qwen4_batch_mm_q8_t" #NTT_)]] \
-kernel void kernel_qwen4_batch_mm_q8<NTT_>(constant ds4_metal_args_qwen4_dense_mm &, device const char *, \
+#define QWEN4_BATCH_MM_INSTANCE(NAME_, NTT_, PIPE_) \
+template [[host_name("kernel_qwen4_batch_mm_q8_" #NAME_)]] \
+kernel void kernel_qwen4_batch_mm_q8<NTT_, PIPE_>(constant ds4_metal_args_qwen4_dense_mm &, device const char *, \
         device const float *, device float *, uint3, ushort, ushort);
-QWEN4_BATCH_MM_INSTANCE(1)
-QWEN4_BATCH_MM_INSTANCE(2)
+QWEN4_BATCH_MM_INSTANCE(t1, 1, false)
+QWEN4_BATCH_MM_INSTANCE(t2, 2, false)
+QWEN4_BATCH_MM_INSTANCE(t1p, 1, true)
 
 /* out[t][r] = w[r] . x[t] for verify batches of up to eight rows on narrow
  * Q8_0 projections (out_rows <= 512).  A threadgroup owns NR output rows

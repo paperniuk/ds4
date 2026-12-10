@@ -62400,6 +62400,18 @@ static void qwen4_ane_pause(bool pause) {
     else if (!pause && g_qwen4_ane.state == 3) g_qwen4_ane.state = 1;
 }
 
+/* The fewest prompt rows a prefill call needs for its chunks to run in an
+ * ANE pair (a lone last chunk is halved when both halves reach min_rows);
+ * 0 when the ANE takes no prompt chunks. */
+static uint32_t qwen4_ane_pair_min_rest(void) {
+    if (g_qwen4_ane.state < 0) g_qwen4_ane.state = qwen4_ane_env("DS4_ANE", 0u) ? 2 : 0;
+    if (g_qwen4_ane.state == 0 || ds4_gpu_ane_failed()) return 0;
+    if (g_qwen4_ane.state == 1 && !g_qwen4_ane.pipe) return 0;
+    if (g_qwen4_ane.state == 2 && qwen4_ane_env("DS4_ANE_PIPE", 1u) == 0) return 0;
+    const uint32_t min_rows = g_qwen4_ane.min_rows ? g_qwen4_ane.min_rows : qwen4_ane_env("DS4_ANE_MIN_ROWS", 512u);
+    return 2u * (min_rows ? min_rows : 1u);
+}
+
 /* Prefill chunks run in pairs, the second one layer behind the first, so
  * the ANE works on one while the GPU runs the other (DS4_ANE_PIPE=0 runs
  * them one at a time). */
@@ -62543,6 +62555,7 @@ static bool qwen4_ane_ready(const ds4_model *m, const ds4_weights *w, uint32_t T
     return false;
 }
 static bool qwen4_ane_on(uint32_t T) { (void)T; return false; }
+static uint32_t qwen4_ane_pair_min_rest(void) { return 0; }
 static void qwen4_ane_off(void) {}
 static void qwen4_ane_pause(bool pause) { (void)pause; }
 static bool qwen4_ane_pipe(void) { return false; }
@@ -92903,6 +92916,17 @@ int ds4_session_anchor_pos(const ds4_session *s) {
     (void)s;
 #endif
     return -1;
+}
+
+int ds4_session_prefill_min_rest(const ds4_session *s) {
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+    if (s && ds4_session_is_qwen4(s) && !s->qwen4_graph.ssd_streaming && !s->distributed &&
+        !s->engine->tp.active)
+        return (int)qwen4_ane_pair_min_rest();
+#else
+    (void)s;
+#endif
+    return 0;
 }
 
 /* The restored session keeps checkpoint[0, anchor) and is marked rewound, so

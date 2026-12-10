@@ -11414,6 +11414,23 @@ static int kv_cache_store_len(const kv_disk_cache *kc, int tokens) {
     return ds4_kvstore_store_len(kc, tokens);
 }
 
+/* An aligned cold checkpoint stops the prefill there.  When the rest of the
+ * prompt would be too short for the engine's fastest prefill (Qwen3.8 with
+ * the Neural Engine runs a lone chunk of under 1024 rows on the GPU alone),
+ * stop an alignment step earlier, or store the whole prompt once it is
+ * prefilled.  A 2.9K-token prompt prefilled 2048 + 826 took 3.65 s, in one
+ * call 3.2 s. */
+static int kv_cache_cold_len_paired(server *s, server_slot *slot, int len, int cold) {
+    const int min_rest = ds4_session_prefill_min_rest(slot->session);
+    const int align = s->kv.opt.boundary_align_tokens;
+    if (min_rest <= 0 || cold >= len) return cold;
+    while (len - cold < min_rest) {
+        if (align <= 0 || cold - align < s->kv.opt.min_tokens) return len;
+        cold -= align;
+    }
+    return cold;
+}
+
 static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
                                     const ds4_tokens *prompt,
                                     int prefix_token_id,
@@ -14127,7 +14144,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         const int anchor = kv_cache_chat_anchor_pos(&s->kv, prompt_for_sync,
                                                     prefix, user, assistant);
         cold_store_len = anchor >= s->kv.opt.min_tokens ?
-                         anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
+                         anchor : kv_cache_cold_len_paired(s, slot, prompt_for_sync->len,
+                                                           kv_cache_store_len(&s->kv, prompt_for_sync->len));
     }
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {

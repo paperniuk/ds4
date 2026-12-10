@@ -658,6 +658,10 @@ bool ds4_session_anchor_restore(ds4_session *s);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);
+/* The fewest prompt tokens a sync should prefill for the engine to keep its
+ * fastest prefill path (Qwen3.8 with the Neural Engine: a shorter call runs
+ * on the GPU alone); 0 when any length is as fast. */
+int ds4_session_prefill_min_rest(const ds4_session *s);
 int ds4_engine_routed_quant_bits(ds4_engine *e);
 bool ds4_engine_has_output_head(ds4_engine *e);
 bool ds4_engine_has_mtp(ds4_engine *e);

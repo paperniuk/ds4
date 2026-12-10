@@ -88,6 +88,7 @@ usage: dstar <command> [options]
                          slower on prose and edits, 2.1 GB more memory
       --no-vision        do not load the vision encoder
       --ane              use the Neural Engine for part of prompt processing
+                         (on by default for qwen4; --no-ane turns it off)
       --power N          keep the GPU busy N% of the time, 1..100: a cooler
                          and quieter Mac for a proportionally slower model
       NAME or FILE       serve another model instead: a GGUF path or a word
@@ -96,7 +97,7 @@ usage: dstar <command> [options]
                          from the SSD, the rest goes after --
       --dry-run          print the server command instead of running it
       -- ARGS            pass the remaining arguments to ds4-server
-  chat [--quant NAME] [--power N] [--dflash] [--ane] [NAME or FILE] [-- ARGS]
+  chat [--quant NAME] [--power N] [--dflash] [--ane | --no-ane] [NAME or FILE] [-- ARGS]
                          interactive chat in the terminal
   doctor [--quant NAME]  check the machine, the files and the memory limit
   opencode               print the OpenCode provider block
@@ -548,7 +549,7 @@ serve_other() {
 }
 
 cmd_serve() {
-    local ctx="" mtp=1 fast_mtp=0 vision=1 dry=0 model="" power="" ane=0 dflash=0 dfly=0
+    local ctx="" mtp=1 fast_mtp=0 vision=1 dry=0 model="" power="" ane="" dflash=0 dfly=0
     while [ $# -gt 0 ]; do
         case $1 in
             --ctx) [ $# -ge 2 ] || die "--ctx needs a value"; ctx=$(parse_ctx "$2"); shift ;;
@@ -559,6 +560,7 @@ cmd_serve() {
             --dfly2) dfly=1 ;;
             --no-vision) vision=0 ;;
             --ane) ane=1; ANE_GIB=0.9 ;;
+            --no-ane) ane=0 ;;
             --dflash) dflash=1; DFL_GIB=2.1 ;;
             --power) [ $# -ge 2 ] || die "--power needs a value"; power=$(parse_power "$2") || exit 1; shift ;;
             --quant) [ $# -ge 2 ] || die "--quant needs $QUANT_CHOICES"; QUANT=$2; shift ;;
@@ -574,6 +576,9 @@ cmd_serve() {
     if [ -n "$power" ]; then set -- --power "$power" "$@"; fi
     check_machine
     [ -n "$model" ] || model=$(default_model) || exit 1
+    # Qwen4-35B-A3B prefills about 15% faster with the Neural Engine, so it
+    # is on unless --no-ane
+    if [ -z "$ane" ] && [ -n "$model" ] && is_qwen4_35b "$model"; then ane=1; fi
     if [ "$ane" = 1 ]; then export DS4_ANE=1; fi
     if [ "$dflash" = 1 ] && [ "$mtp" = 0 ]; then die "--dflash requires speculative decoding; remove --no-mtp"; fi
     if [ "$dfly" = 1 ]; then
@@ -686,13 +691,14 @@ cmd_serve() {
 }
 
 cmd_chat() {
-    local model="" power="" dflash=0 dfly=0 ane=0
+    local model="" power="" dflash=0 dfly=0 ane=""
     while :; do
         case ${1:-} in
             --quant) [ $# -ge 2 ] || die "--quant needs $QUANT_CHOICES"; QUANT=$2; shift ;;
             --power) [ $# -ge 2 ] || die "--power needs a value"; power=$(parse_power "$2") || exit 1; shift ;;
             --dflash) dflash=1 ;;
             --ane) ane=1 ;;
+            --no-ane) ane=0 ;;
             *) break ;;
         esac
         shift
@@ -707,6 +713,7 @@ cmd_chat() {
             --dflash) dflash=1 ;;
             --dfly2) dfly=1 ;;
             --ane) ane=1 ;;
+            --no-ane) ane=0 ;;
             *) break ;;
         esac
         shift
@@ -715,6 +722,7 @@ cmd_chat() {
     if [ -n "$power" ]; then set -- --power "$power" "$@"; fi
     check_machine
     [ -n "$model" ] || model=$(default_model) || exit 1
+    if [ -z "$ane" ] && [ -n "$model" ] && is_qwen4_35b "$model"; then ane=1; fi
     if [ "$ane" = 1 ]; then export DS4_ANE=1; fi
     if [ "$dfly" = 1 ]; then
         local draft

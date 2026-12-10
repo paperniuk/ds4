@@ -5784,6 +5784,12 @@ int main(void) {
     test_attn_mm(4, 128, false);
     test_attn_mm(8, 128, false);
     test_attn_mm(9, 128, false);
+    /* query groups of 8 and 4 heads take the one-tile kernel */
+    test_attn_mm_keys(40, 0, false, 6, 16, false);
+    test_attn_mm_keys(37, 3000, true, 6, 16, false);
+    test_attn_mm_keys(70, 100, false, 6, 16, false);
+    test_attn_mm_keys(33, 50, false, 6, 8, false);
+    test_attn_mm_keys(21, 900, true, 6, 8, false);
 #ifdef __APPLE__
     test_attn_prefill_partition();
 #else

@@ -52062,6 +52062,8 @@ enum {
     QWEN4_K_ATTN_DECODE_ROWS_Q8_NPT8,
     QWEN4_K_ATTN_DECODE_ROWS_Q8_NPT4,
     QWEN4_K_ATTN_MM_Q8,
+    QWEN4_K_ATTN_MM8,
+    QWEN4_K_ATTN_MM8_Q8,
     QWEN4_K_DFL_STREAM_MEAN,
     QWEN4_K_DFL_RMS,
     QWEN4_K_DFL_CONV,
@@ -52289,6 +52291,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_attn_decode_rows_q8_npt8",
     "kernel_qwen4_attn_decode_rows_q8_npt4",
     "kernel_qwen4_attn_mm_q8",
+    "kernel_qwen4_attn_mm8",
+    "kernel_qwen4_attn_mm8_q8",
     "kernel_qwen4_dfl_stream_mean",
     "kernel_qwen4_dfl_rms",
     "kernel_qwen4_dfl_conv",
@@ -53716,7 +53720,13 @@ static int qwen4_attn_tensor_impl(
      * arithmetic: its row count is a partition detail, not a phase change. */
     if (n_splits == 1 && (prefill_mm || n_tokens > 8u) && head_dim == 256u && n_head / n_head_kv <= 16u &&
         getenv("DS4_QWEN4_NO_ATTN_MM") == NULL) {
-        return qwen4_dispatch(g_qwen4_kv_q8 ? QWEN4_K_ATTN_MM_Q8 : QWEN4_K_ATTN_MM, &args, sizeof(args), b, 7,
+        /* Groups of at most eight query heads fill one 8-row tile; the
+         * two-tile kernel left its second tile as padding.
+         * DS4_QWEN4_ATTN_MM16=1 keeps the two-tile kernel. */
+        const bool one_tile = n_head / n_head_kv <= 8u && getenv("DS4_QWEN4_ATTN_MM16") == NULL;
+        const int k = one_tile ? (g_qwen4_kv_q8 ? QWEN4_K_ATTN_MM8_Q8 : QWEN4_K_ATTN_MM8)
+                               : (g_qwen4_kv_q8 ? QWEN4_K_ATTN_MM_Q8 : QWEN4_K_ATTN_MM);
+        return qwen4_dispatch(k, &args, sizeof(args), b, 7,
                               MTLSizeMake(n_head_kv, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
     }
     const int kd = g_qwen4_kv_q8 ? (head_dim == 256u ? QWEN4_K_ATTN_DECODE_Q8_NPT8 : QWEN4_K_ATTN_DECODE_Q8_NPT4) :

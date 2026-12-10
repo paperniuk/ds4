@@ -62845,10 +62845,11 @@ static bool qwen4_moe_profile_boundary(bool enabled, double *last, double *elaps
 }
 
 #ifdef DS4_HAS_QWEN4_METAL
-/* Qwen4-35B-A3B's per-row expert kernels beat the tiled GEMM up to about
- * 176 rows on M1 Max (one forward: 96 rows 398 -> 319 ms, 128 rows
- * 454 -> 395, 160 rows 501 -> 485; at 192 the GEMM wins, 555 vs 571). */
-#define QWEN4_35B_MOE_MM_MIN 176u
+/* Qwen4-35B-A3B's per-row expert kernels match the tiled GEMM up to about
+ * 48 rows on M1 Max now that the GEMM builds its K-quant weights in
+ * registers (prefill tok/s, rows: per-row / GEMM: 16 129 / 122, 33 170 /
+ * 170, 48 211 / 235, 64 253 / 292, 144 322 / 435). */
+#define QWEN4_35B_MOE_MM_MIN 48u
 
 static uint32_t qwen4_moe_mm_min(void) {
     const char *env = getenv("DS4_QWEN4_MOE_MM_MIN");

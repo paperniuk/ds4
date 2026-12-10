@@ -54696,11 +54696,13 @@ static bool qwen4_moe_mm_reg_half(void) {
 static bool qwen4_moe_mm_reg_cb(uint32_t type, uint32_t nt) {
     /* Register tiles for the codebook experts (IQ2_XXS .. IQ3_S, IQ4_NL),
      * with half activations; the IQ3_XXS pack mixes them with Q2_0 down
-     * experts.  Measured on M1 Max; DS4_QWEN4_MOE_REG_CB=0 keeps the staged
-     * tiles. */
+     * experts.  Also the K-quant and IQ4_XS experts of unsloth's
+     * Qwen4-35B-A3B, where a 2048-token chunk prefills 18% faster.  Measured
+     * on M1 Max; DS4_QWEN4_MOE_REG_CB=0 keeps the staged tiles. */
     const bool cb = type == 16u || type == DS4_METAL_TENSOR_IQ2_XS || type == DS4_METAL_TENSOR_IQ2_S ||
                     type == DS4_METAL_TENSOR_IQ3_XXS || type == DS4_METAL_TENSOR_IQ3_S ||
-                    type == DS4_METAL_TENSOR_IQ4_NL;
+                    type == DS4_METAL_TENSOR_IQ4_NL || type == 12u || type == 13u || type == 14u ||
+                    type == 23u;
     const int override = ds4_gpu_env_bool("DS4_QWEN4_MOE_REG_CB");
     return cb && nt <= 4u && qwen4_moe_mm_reg_half() &&
            (override >= 0 ? override != 0 : ds4_gpu_device_name_contains("M1"));

@@ -6819,9 +6819,9 @@ static inline void qwen4_dequant_raw16(qwen4_raw16 r, uint b, uint q0, uint type
     }
 }
 
-/* 16 values of the codebook register tiles: quarters q0 and q0 + 1 of
- * 32-block b, IQ2_XXS as the staged tiles' 8-value steps, the others through
- * qwen4_mm_deq16 */
+/* 16 values of the register tiles: quarters q0 and q0 + 1 of 32-block b,
+ * IQ2_XXS as the staged tiles' 8-value steps, Q4_K through its 16-value
+ * dequantizer, the others through qwen4_mm_deq16 */
 static inline void qwen4_reg_deq16(device const char *row, uint b, uint q0, uint type, thread float4x4 &w) {
     if (type == 16) {
         const uint sb = b / 8, ib32 = b % 8;
@@ -6839,6 +6839,12 @@ static inline void qwen4_reg_deq16(device const char *row, uint b, uint q0, uint
         }
         return;
     }
+#ifdef DS4Q_QUANTS
+    if (type == 12) {
+        dequantize_q4_K((device const block_q4_K *)row + b / 8, (short)((b % 8) * 2 + q0 / 2), w);
+        return;
+    }
+#endif
     qwen4_mm_deq16(row, b, q0, type, w);
 }
 

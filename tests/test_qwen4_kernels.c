@@ -3215,14 +3215,16 @@ static void test_moe_mm_tiles_iq2(arena_t *a, uint32_t gate_type, uint32_t down_
 static void test_moe_mm_tiles_exact(arena_t *a, uint32_t down_type) {
     const uint32_t T = 641, E = 256, F = 256, NE = 4, slots = 2, n_out = 3, list_cap = T + 7, guard = 16;
     const uint64_t mid_n = (uint64_t)T * n_out * F, part_n = (uint64_t)T * n_out * E;
-    const char *env_names[] = {"DS4_QWEN4_MOE_MID_TILES", "DS4_QWEN4_MOE_DOWN_TILES", "DS4_QWEN4_MOE_MM_NAX"};
-    char *saved_env[3];
-    for (uint32_t i = 0; i < 3; i++) {
+    const char *env_names[] = {"DS4_QWEN4_MOE_MID_TILES", "DS4_QWEN4_MOE_DOWN_TILES", "DS4_QWEN4_MOE_MM_NAX",
+                               "DS4_QWEN4_MOE_REG_CB"};
+    char *saved_env[4];
+    for (uint32_t i = 0; i < 4; i++) {
         const char *v = getenv(env_names[i]);
         saved_env[i] = v ? strdup(v) : NULL;
         require_ok(!v || saved_env[i] != NULL, "save MoE tile caps environment");
     }
     setenv("DS4_QWEN4_MOE_MM_NAX", "0", 1);   /* caps/nt8 sections pin the simdgroup tiles */
+    setenv("DS4_QWEN4_MOE_REG_CB", "0", 1);   /* staged tiles; the register tiles are checked in test_moe_types */
     double *gate_shadow, *up_shadow, *down_shadow;
     const uint64_t gate_off = arena_q4_K(a, (uint64_t)NE * F, E, &gate_shadow, 0.05f);
     const uint64_t up_off = arena_q4_K(a, (uint64_t)NE * F, E, &up_shadow, 0.05f);
@@ -3457,7 +3459,7 @@ static void test_moe_mm_tiles_exact(arena_t *a, uint32_t down_type) {
     }
     printf("  MoE tile caps T=%u Q4_K/%s: caps 1,16,32 and 64-token gate/up tiles byte-exact mid/down vs cap8\n",
            T, down_type == 39u ? "mxfp4" : "q8_0");
-    for (uint32_t i = 0; i < 3; i++) {
+    for (uint32_t i = 0; i < 4; i++) {
         if (saved_env[i]) setenv(env_names[i], saved_env[i], 1); else unsetenv(env_names[i]);
         free(saved_env[i]);
     }
@@ -5583,7 +5585,7 @@ int main(void) {
 #endif
     arena_t arena;
     arena.size = (uint64_t)(getenv("QWEN4_MOE_PACK_BENCH") || getenv("QWEN4_MOE_DECODE_BENCH") ? 8192u :
-                            run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 3072u) << 20;  /* both test sets */
+                            run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 3328u) << 20;  /* both test sets */
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
     if (run_hc_35b) arena.size = 32ull << 20;
@@ -5810,6 +5812,18 @@ int main(void) {
     test_moe(&arena, 16, 10, 2560, 640, 1, 12u);
     test_moe(&arena, 16, 10, 2560, 640, 2, 12u);
     test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);
+    {
+        /* Qwen4-35B-A3B expert pairs through the prompt tiles, staged and
+         * register (the default on M1) */
+        static const uint32_t pairs35[][2] = {{23u, 13u}, {12u, 13u}, {13u, 14u}};
+        static const char *cb_mode[2] = {"0", "1"};
+        for (uint32_t m = 0; m < 2u; m++) {
+            setenv("DS4_QWEN4_MOE_REG_CB", cb_mode[m], 1);
+            for (uint32_t i = 0; i < 3u; i++)
+                test_moe_types(&arena, 16, 8, 2048, 512, 40, pairs35[i][0], pairs35[i][1]);
+        }
+        unsetenv("DS4_QWEN4_MOE_REG_CB");
+    }
     test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
     test_moe_types(&arena, 16, 10, 2560, 640, 37, 16u, 10u);
     test_moe_types(&arena, 8, 6, 256, 256, 9, 16u, 10u);

@@ -1106,9 +1106,13 @@ static DS4_MAYBE_UNUSED bool qwen4_attention_needs_index_query(uint32_t pos0, ui
 static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
     uint32_t chunk = requested;
     if (!chunk) {
+        /* The Neural Engine's programs take chunks of up to 2048 rows
+         * (QWEN4_ANE_ROWS); a longer chunk runs on the GPU alone. */
+        const char *ane = getenv("DS4_ANE");
+        const unsigned long def = ane && ane[0] && strtoul(ane, NULL, 10) ? 2048ul : 8192ul;
         const char *env = getenv("DS4_QWEN4_PREFILL_CHUNK");
-        const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : 8192ul;
-        chunk = v == 0 || v > 65536ul ? 8192u : (uint32_t)v;
+        const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : def;
+        chunk = v == 0 || v > 65536ul ? (uint32_t)def : (uint32_t)v;
     }
     return chunk > ctx ? ctx : chunk;
 }

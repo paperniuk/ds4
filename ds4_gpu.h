@@ -46,6 +46,11 @@ typedef struct {
 int ds4_gpu_init(void);
 void ds4_gpu_cleanup(void);
 #ifdef __APPLE__
+/* Decode scopes bracket the Metal work for one forward or speculative cycle. */
+int ds4_gpu_kernel_profile_begin(void);
+void ds4_gpu_kernel_profile_end(uint32_t tokens);
+#endif
+#ifdef __APPLE__
 /* Metal: the V4.1 decode fast paths, each with one opt-out, DS4_METAL_DISABLE_V41_<NAME>, read once into this mask;
  * "0" means not set. */
 enum {

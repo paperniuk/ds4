@@ -63379,7 +63379,7 @@ static bool qwen4_dfl_capture_mixed(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_
  * everything is causal by construction because the recurrent kernels walk
  * tokens in order and attention reads the caches written for the same
  * chunk.  g->R keeps the pre-mixer streams of every row afterwards. */
-static bool qwen4_graph_forward_tokens_once(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+static bool qwen4_graph_forward_tokens_once_body(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                             const int *tokens, uint32_t T, float *logits_out, bool all_rows,
                                             const float *ple_rows) {
     if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->ctx_cap) return false;
@@ -63545,6 +63545,21 @@ static bool qwen4_graph_state_copy_ane(ds4_qwen4_gpu_graph *g, bool save) {
  * (qwen4_graph_pair_tail) computes them on the GPU and keeps z and the
  * shared expert on the ANE: a lone 700-row chunk 358 -> 396 tok/s, 1000
  * rows 398 -> 410. */
+/* DS4_METAL_KERNEL_PROFILE also times prefill and verify forwards; a
+ * decode step that opened its own scope keeps it (nested begins return 0). */
+static bool qwen4_graph_forward_tokens_once(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                            const int *tokens, uint32_t T, float *logits_out, bool all_rows,
+                                            const float *ple_rows) {
+#ifdef DS4_HAS_QWEN4_METAL
+    const int profile = ds4_gpu_kernel_profile_begin();
+#endif
+    const bool ok = qwen4_graph_forward_tokens_once_body(g, m, w, tokens, T, logits_out, all_rows, ple_rows);
+#ifdef DS4_HAS_QWEN4_METAL
+    if (profile) ds4_gpu_kernel_profile_end(ok ? T : 0u);
+#endif
+    return ok;
+}
+
 static bool qwen4_graph_forward_tokens_ple(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                            const int *tokens, uint32_t T, float *logits_out, bool all_rows,
                                            const float *ple_rows) {
@@ -63860,9 +63875,29 @@ static bool qwen4_graph_forward_pair(ds4_qwen4_gpu_graph *g, const ds4_model *m,
            qwen4_graph_forward_tokens_once(g, m, w, tokens + TA, TB, logits_out, false, ple_b);
 }
 
+static inline int qwen4_profile_begin(void) {
+#ifdef DS4_HAS_QWEN4_METAL
+    return ds4_gpu_kernel_profile_begin();
+#else
+    return 0;
+#endif
+}
+
+static inline void qwen4_profile_end(int scope, uint32_t tokens) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (scope) ds4_gpu_kernel_profile_end(tokens);
+#else
+    (void)scope;
+    (void)tokens;
+#endif
+}
+
 static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                       int token, float *logits_out) {
-    return qwen4_graph_forward_tokens(g, m, w, &token, 1, logits_out, false);
+    const int profile = qwen4_profile_begin();
+    const bool ok = qwen4_graph_forward_tokens(g, m, w, &token, 1, logits_out, false);
+    qwen4_profile_end(profile, ok ? 1u : 0u);
+    return ok;
 }
 
 /* Copy the recurrent state (GDN states and conv histories, PLE history and
@@ -64578,7 +64613,9 @@ static int generate_qwen4_metal_argmax(
             if (max_rows > (uint32_t)(n_predict - n_generated) + 1u) max_rows = (uint32_t)(n_predict - n_generated) + 1u;
             if (max_rows > g->ctx_cap - g->pos) max_rows = g->ctx_cap - g->pos;
             if (max_rows > g->cap_tokens) max_rows = g->cap_tokens;
+            const int profile = qwen4_profile_begin();
             const uint32_t n = qwen4_dfl_cycle(g, model, weights, token, max_rows, rows, out, &st);
+            qwen4_profile_end(profile, n);
             if (!n) {
                 fprintf(stderr, "ds4: Qwen DFlash2 cycle failed at position %u\n", g->pos);
                 free(rows);
@@ -80877,6 +80914,20 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     accepted[0] = first_token;
     return 1;
 }
+
+static int qwen4_session_speculate(ds4_session *s, int first_token, int eos_token,
+                                  float temperature, int top_k, float top_p, float min_p,
+                                  uint64_t *rng, bool exact_sampling,
+                                  int *accepted, int accepted_cap, char *err, size_t errlen) {
+    const int profile = qwen4_profile_begin();
+    const int n = s->qwen4_dfl ?
+        ds4_session_qwen4_dfl_cycle(s, first_token, eos_token, temperature, top_k, top_p, min_p,
+                                   rng, exact_sampling, accepted, accepted_cap, err, errlen) :
+        ds4_session_qwen4_spec_cycle(s, first_token, temperature, top_k, top_p, min_p,
+                                    rng, exact_sampling, accepted, accepted_cap, err, errlen);
+    qwen4_profile_end(profile, n > 0 ? (uint32_t)n : 0u);
+    return n;
+}
 #endif
 #endif
 
@@ -86415,6 +86466,10 @@ static int ds4_sessions_eval_batch_native(
 #if defined(__APPLE__)
     if (e->tp.active) ds4_gpu_tp_set_session_batch_mode(1);
 #endif
+#ifdef DS4_HAS_QWEN4_METAL
+    const int profile = !prefill && ds4_session_is_qwen4(items[0].session)
+        ? qwen4_profile_begin() : 0;
+#endif
     bool ok = ds4_gpu_begin_commands() != 0;
     const bool native_ds41 = ds4_session_is_ds41(items[0].session);
     const uint32_t prefill_rows = prefill ?
@@ -86540,6 +86595,9 @@ static int ds4_sessions_eval_batch_native(
              ds4_sessions_tp_recv_logits(e, prefill, items, count,
                                           err, errlen);
     }
+#ifdef DS4_HAS_QWEN4_METAL
+    qwen4_profile_end(profile, ok ? (uint32_t)count : 0u);
+#endif
     if (!ok) {
         if (prefill) ds4_session_invalidate(prefill);
         for (int i = 0; i < count; i++) {
@@ -86877,6 +86935,15 @@ static bool qwen4_batch_spec_next(const ds4_engine *e) {
     if (cp <= 0.0f || cs <= 0.0f) return cycle % 32u < 8u;
     return (1.0f + p) * cp > cs ? cycle % 128u >= 2u : cycle % 32u < 2u;
 }
+
+typedef struct {
+    int active;
+    uint32_t tokens;
+} qwen4_profile_scope;
+
+static void qwen4_profile_end_scope(qwen4_profile_scope *scope) {
+    qwen4_profile_end(scope->active, scope->tokens);
+}
 #endif
 
 int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count,
@@ -86947,6 +87014,9 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
             N += mem[i].n;
         }
         ds4_qwen4_gpu_graph *arena = e->qwen4_shared_workspace;
+        qwen4_profile_scope profile __attribute__((cleanup(qwen4_profile_end_scope))) = {
+            .active = qwen4_profile_begin(),
+        };
         bool ok = ds4_gpu_begin_commands() != 0 &&
                   qwen4_graph_encode_native_session_batch_ragged(mem, count, N, arena, m, w);
         if (!ds4_gpu_end_commands()) ok = false;
@@ -87076,6 +87146,7 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
                     (double)e->qwen4_batch_ms[0], (double)e->qwen4_batch_ms[1], room ? "drafts" : "plain");
         }
         e->qwen4_batch_cycles++;
+        profile.tokens = (uint32_t)count + n_acc;
         return 0;
     }
 #endif
@@ -91714,13 +91785,9 @@ static int ds4_session_eval_speculative_argmax_impl(
         (void)eos_token;
         if (!accepted || accepted_cap <= 0) return 0;
 #ifdef DS4_HAS_QWEN4_GPU
-        if (s->qwen4_dfl && s->qwen4_graph_ready) {
-            return ds4_session_qwen4_dfl_cycle(s, first_token, ignore_eos ? -1 : eos_token, 0.0f, 0, 0.0f, 0.0f,
-                                               NULL, false, accepted, accepted_cap, err, errlen);
-        }
-        if (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && s->qwen4_graph_ready) {
-            return ds4_session_qwen4_spec_cycle(s, first_token, 0.0f, 0, 0.0f, 0.0f, NULL, false,
-                                                accepted, accepted_cap, err, errlen);
+        if (s->qwen4_graph_ready && (s->qwen4_dfl || (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0))) {
+            return qwen4_session_speculate(s, first_token, ignore_eos ? -1 : eos_token, 0.0f, 0, 0.0f, 0.0f,
+                                           NULL, false, accepted, accepted_cap, err, errlen);
         }
 #endif
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
@@ -92594,15 +92661,10 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
     }
     if (ds4_session_is_qwen4(s)) {
 #ifdef DS4_HAS_QWEN4_GPU
-        if (s->qwen4_dfl && s->qwen4_graph_ready) {
-            return ds4_session_qwen4_dfl_cycle(s, first_token, eos_token, temperature, top_k, top_p, min_p, rng,
-                                               s->engine->dspark_exact_sampling, accepted, accepted_cap,
-                                               err, errlen);
-        }
-        if (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && s->qwen4_graph_ready) {
-            return ds4_session_qwen4_spec_cycle(s, first_token, temperature, top_k, top_p, min_p, rng,
-                                                s->engine->dspark_exact_sampling,
-                                                accepted, accepted_cap, err, errlen);
+        if (s->qwen4_graph_ready && (s->qwen4_dfl || (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0))) {
+            return qwen4_session_speculate(s, first_token, eos_token, temperature, top_k, top_p, min_p,
+                                           rng, s->engine->dspark_exact_sampling, accepted, accepted_cap,
+                                           err, errlen);
         }
 #endif
         return ds4_session_eval_speculative_argmax(

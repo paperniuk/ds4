@@ -124,6 +124,7 @@ static const ds4_gpu_quant_kind *ds4_gpu_quant_kind_find(uint32_t type) {
 }
 
 @class DS4MetalQ4ExpertTable;
+@class DS4ProfileStep;
 
 static id<MTLDevice> g_device;
 static id<MTLCommandQueue> g_queue;
@@ -132,6 +133,9 @@ static id<MTLCommandBuffer> g_batch_cb;
 static id<MTLComputeCommandEncoder> g_batch_enc;
 static BOOL g_batch_encoder_concurrent;
 static BOOL g_batch_has_work;
+
+static BOOL g_kernel_profile_enabled;
+static DS4ProfileStep *g_profile_step;
 
 /* ---- Encoder timeline diagnostic (DS4_METAL_ENCODER_TIMELINE=<file>) ----
  * Gives every batch dispatch group its own compute pass with stage-boundary
@@ -167,16 +171,18 @@ static FILE *g_timeline_file;
 static pthread_mutex_t g_timeline_mutex = PTHREAD_MUTEX_INITIALIZER;
 static DS4TimelineBatch *g_timeline_batch;
 static uint64_t g_timeline_seq;
-static NSMutableDictionary<NSNumber *, NSString *> *g_timeline_pso_names;
 static id<MTLCounterSet> g_timeline_counter_set;
 static BOOL g_timeline_encoder_hooked;
 
+static char g_pipeline_function_name_key;
+
 static void ds4_gpu_timeline_note_pso_name(id pso, NSString *name) {
-    if (!g_timeline_enabled || !pso || !name) return;
-    pthread_mutex_lock(&g_timeline_mutex);
-    if (!g_timeline_pso_names) g_timeline_pso_names = [NSMutableDictionary dictionary];
-    g_timeline_pso_names[@((uintptr_t)pso)] = name;
-    pthread_mutex_unlock(&g_timeline_mutex);
+    if ((!g_timeline_enabled && !g_kernel_profile_enabled) || !pso || !name) return;
+    objc_setAssociatedObject(pso, &g_pipeline_function_name_key, name, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static NSString *ds4_gpu_pipeline_function_name(id<MTLComputePipelineState> pso) {
+    return pso ? objc_getAssociatedObject(pso, &g_pipeline_function_name_key) : nil;
 }
 
 @interface NSObject (DS4TimelineSwizzle)
@@ -219,11 +225,7 @@ static ds4_timeline_rec *ds4_gpu_timeline_current_rec(void) {
     [self ds4_tl_setComputePipelineState:pso];
     ds4_timeline_rec *rec = ds4_gpu_timeline_current_rec();
     if (!rec) return;
-    NSString *name = nil;
-    pthread_mutex_lock(&g_timeline_mutex);
-    if (g_timeline_pso_names) name = g_timeline_pso_names[@((uintptr_t)pso)];
-    pthread_mutex_unlock(&g_timeline_mutex);
-    const char *cname = name ? [name UTF8String] : "?";
+    const char *cname = [ds4_gpu_pipeline_function_name(pso) UTF8String] ?: "?";
     if (rec->kernel[0] == '\0') {
         snprintf(rec->kernel, sizeof(rec->kernel), "%s", cname);
     } else if (strstr(rec->kernel, cname) == NULL) {
@@ -258,18 +260,27 @@ static ds4_timeline_rec *ds4_gpu_timeline_current_rec(void) {
 
 static void ds4_gpu_timeline_swizzle(Class cls, SEL orig, SEL repl) {
     Method m_orig = class_getInstanceMethod(cls, orig);
-    Method m_repl = class_getInstanceMethod(cls, repl);
+    Method m_repl = class_getInstanceMethod([NSObject class], repl);
     if (!m_orig || !m_repl) {
         fprintf(stderr, "ds4: timeline hook missing for %s\n", sel_getName(orig));
         return;
     }
-    if (class_addMethod(cls, orig, method_getImplementation(m_repl),
-                        method_getTypeEncoding(m_orig))) {
-        class_replaceMethod(cls, repl, method_getImplementation(m_orig),
-                            method_getTypeEncoding(m_orig));
-    } else {
-        method_exchangeImplementations(m_orig, m_repl);
-    }
+    IMP orig_imp = method_getImplementation(m_orig);
+    IMP repl_imp = method_getImplementation(m_repl);
+    if (orig_imp == repl_imp) return;
+    const char *types = method_getTypeEncoding(m_orig);
+    class_replaceMethod(cls, repl, orig_imp, types);
+    class_replaceMethod(cls, orig, repl_imp, types);
+}
+
+static void ds4_gpu_hook_pipeline_names(id<MTLDevice> device) {
+    Class cls = object_getClass(device);
+    ds4_gpu_timeline_swizzle(cls,
+        @selector(newComputePipelineStateWithFunction:error:),
+        @selector(ds4_tl_newComputePipelineStateWithFunction:error:));
+    ds4_gpu_timeline_swizzle(cls,
+        @selector(newComputePipelineStateWithDescriptor:options:reflection:error:),
+        @selector(ds4_tl_newComputePipelineStateWithDescriptor:options:reflection:error:));
 }
 
 /* Called once the device exists: opens the log and hooks pipeline creation so
@@ -296,13 +307,7 @@ static void ds4_gpu_timeline_probe(id<MTLDevice> device) {
         return;
     }
     g_timeline_enabled = YES;
-    Class dev_cls = object_getClass(device);
-    ds4_gpu_timeline_swizzle(dev_cls,
-        @selector(newComputePipelineStateWithFunction:error:),
-        @selector(ds4_tl_newComputePipelineStateWithFunction:error:));
-    ds4_gpu_timeline_swizzle(dev_cls,
-        @selector(newComputePipelineStateWithDescriptor:options:reflection:error:),
-        @selector(ds4_tl_newComputePipelineStateWithDescriptor:options:reflection:error:));
+    ds4_gpu_hook_pipeline_names(device);
     fprintf(g_timeline_file, "# ds4 encoder timeline; slide=0x%llx pid=%d\n",
             (unsigned long long)_dyld_get_image_vmaddr_slide(0), (int)getpid());
     fprintf(g_timeline_file, "# B <seq> <n_encoders> <gpu_start_ns> <gpu_end_ns>\n");
@@ -358,7 +363,7 @@ static void ds4_gpu_timeline_resolve(DS4TimelineBatch *b, id<MTLCommandBuffer> c
 
 /* Attach to a freshly created batch command buffer. */
 static void ds4_gpu_timeline_attach(id<MTLCommandBuffer> cb) {
-    if (!g_timeline_enabled || !cb) return;
+    if (!g_timeline_enabled || !cb || g_profile_step) return;
     DS4TimelineBatch *b = [DS4TimelineBatch new];
     b->samples = [NSMutableArray array];
     b->cap = 1024;
@@ -447,6 +452,449 @@ static id<MTLBlitCommandEncoder> ds4_gpu_blit_encoder(id<MTLCommandBuffer> cb, c
     snprintf(rec->kernel, sizeof(rec->kernel), "blit:%s", label ? label : "?");
     return enc;
 }
+
+/* ---- Qwen decode kernel profiler (DS4_METAL_KERNEL_PROFILE=1) ---- */
+enum { DS4_PROFILE_PASSES_PER_BUFFER = 512 };
+
+@interface DS4ProfileStat : NSObject {
+@public
+    uint64_t count, timed;
+    double ns;
+}
+@end
+@implementation DS4ProfileStat
+@end
+
+@interface DS4ProfileStep : NSObject {
+@public
+    NSMutableDictionary<NSString *, DS4ProfileStat *> *stats;
+}
+@end
+@implementation DS4ProfileStep
+@end
+
+@interface DS4ProfileSamples : NSObject {
+@public
+    id<MTLCounterSampleBuffer> buffer;
+    NSMutableArray<NSString *> *names;
+}
+@end
+@implementation DS4ProfileSamples
+@end
+
+static NSMutableDictionary<NSString *, DS4ProfileStat *> *g_profile_stats;
+static pthread_mutex_t g_profile_mutex = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLCounterSet> g_profile_counter_set;
+static uint64_t g_profile_steps, g_profile_tokens, g_profile_every;
+
+static void ds4_profile_add(NSMutableDictionary<NSString *, DS4ProfileStat *> *stats,
+                            NSString *name, uint64_t count, uint64_t timed, double ns) {
+    DS4ProfileStat *s = stats[name];
+    if (!s) stats[name] = s = [DS4ProfileStat new];
+    s->count += count;
+    s->timed += timed;
+    s->ns += ns;
+}
+
+static void ds4_profile_report(const char *when) {
+    NSArray<NSString *> *names = [g_profile_stats keysSortedByValueUsingComparator:
+        ^NSComparisonResult(DS4ProfileStat *a, DS4ProfileStat *b) {
+            return a->ns > b->ns ? NSOrderedAscending :
+                   a->ns < b->ns ? NSOrderedDescending : NSOrderedSame;
+        }];
+    double total = 0.0;
+    uint64_t missed = 0;
+    for (NSString *name in names) {
+        DS4ProfileStat *s = g_profile_stats[name];
+        total += s->ns;
+        missed += s->count - s->timed;
+    }
+    flockfile(stderr);
+    fprintf(stderr, "\nds4: Metal kernel profile (%s) over %" PRIu64 " decode steps, %" PRIu64 " tokens\n",
+            when, g_profile_steps, g_profile_tokens);
+    fprintf(stderr, "%10s %12s %12s %8s  %s\n", "count", "total ms", "mean us", "share", "kernel");
+    for (NSString *name in names) {
+        DS4ProfileStat *s = g_profile_stats[name];
+        fprintf(stderr, "%10" PRIu64 " %12.3f ", s->count, s->ns / 1e6);
+        if (s->timed) fprintf(stderr, "%12.3f ", s->ns / (1e3 * s->timed));
+        else fprintf(stderr, "%12s ", "-");
+        fprintf(stderr, "%7.2f%%  %s\n", total ? 100.0 * s->ns / total : 0.0, name.UTF8String);
+    }
+    fprintf(stderr, "ds4: summed GPU time %.3f ms", total / 1e6);
+    if (g_profile_tokens && !missed)
+        fprintf(stderr, ", %.3f ms/decoded token", total / (1e6 * g_profile_tokens));
+    if (missed) fprintf(stderr, ", %" PRIu64 " passes without valid timing", missed);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+}
+
+static id<MTLCounterSampleBuffer> ds4_profile_new_sample_buffer(void) {
+    MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+    d.counterSet = g_profile_counter_set;
+    d.storageMode = MTLStorageModeShared;
+    d.label = @"ds4 kernel timestamps";
+    d.sampleCount = 2 * DS4_PROFILE_PASSES_PER_BUFFER;
+    return [g_device newCounterSampleBufferWithDescriptor:d error:NULL];
+}
+
+static void ds4_profile_init(void) {
+    const char *env = getenv("DS4_METAL_KERNEL_PROFILE");
+    g_kernel_profile_enabled = env && strcmp(env, "1") == 0;
+    if (!g_kernel_profile_enabled) return;
+    env = getenv("DS4_METAL_KERNEL_PROFILE_EVERY");
+    if (env && isdigit((unsigned char)env[0])) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long long n = strtoull(env, &end, 10);
+        if (errno == 0 && *end == '\0') g_profile_every = n;
+    }
+    if ([g_device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        for (id<MTLCounterSet> cs in g_device.counterSets) {
+            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                g_profile_counter_set = cs;
+                if (!ds4_profile_new_sample_buffer()) g_profile_counter_set = nil;
+                break;
+            }
+        }
+    }
+    ds4_gpu_hook_pipeline_names(g_device);
+    g_profile_stats = [NSMutableDictionary new];
+    fprintf(stderr, "ds4: Metal kernel profile enabled (%s)\n",
+            g_profile_counter_set ? "stage-boundary timestamp counters" :
+                                    "one command buffer per dispatch, GPUStartTime/GPUEndTime");
+}
+
+int ds4_gpu_kernel_profile_begin(void) {
+    if (!g_kernel_profile_enabled || g_profile_step) return 0;
+    g_profile_step = [DS4ProfileStep new];
+    g_profile_step->stats = [NSMutableDictionary new];
+    g_timeline_batch = nil;
+    return 1;
+}
+
+void ds4_gpu_kernel_profile_end(uint32_t tokens) {
+    @autoreleasepool {
+        if (!tokens && g_batch_cb) (void)ds4_gpu_synchronize();
+        DS4ProfileStep *step = g_profile_step;
+        g_profile_step = nil;
+        if (!tokens) return;
+        pthread_mutex_lock(&g_profile_mutex);
+        if (g_profile_counter_set && step->stats.count) {
+            bool timed = false;
+            for (DS4ProfileStat *s in step->stats.objectEnumerator) {
+                if (s->timed) { timed = true; break; }
+            }
+            if (!timed) {
+                pthread_mutex_unlock(&g_profile_mutex);
+                g_profile_counter_set = nil;
+                fprintf(stderr, "ds4: Metal kernel profile received no valid counters for this step; "
+                                "using one command buffer per dispatch from the next step\n");
+                return;
+            }
+        }
+        for (NSString *name in step->stats) {
+            DS4ProfileStat *s = step->stats[name];
+            ds4_profile_add(g_profile_stats, name, s->count, s->timed, s->ns);
+        }
+        pthread_mutex_unlock(&g_profile_mutex);
+        g_profile_steps++;
+        g_profile_tokens += tokens;
+        if (g_profile_every && g_profile_steps % g_profile_every == 0)
+            ds4_profile_report("cumulative");
+    }
+}
+
+static void ds4_profile_cleanup(void) {
+    if (!g_kernel_profile_enabled) return;
+    ds4_profile_report("close");
+    g_profile_step = nil;
+    g_profile_stats = nil;
+    g_profile_counter_set = nil;
+    g_profile_steps = g_profile_tokens = g_profile_every = 0;
+    g_kernel_profile_enabled = NO;
+}
+
+typedef struct { uint64_t cpu_ns; MTLTimestamp gpu; } ds4_profile_clock;
+
+static ds4_profile_clock ds4_profile_sample_clock(id<MTLDevice> device) {
+    MTLTimestamp cpu, gpu;
+    const uint64_t before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    const uint64_t after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    /* Some system configurations return Mach ticks in cpu. Bracket the
+     * clock sample in uptime nanoseconds so the scale always uses ns. */
+    const uint64_t ns = cpu >= before && cpu <= after ? cpu : before + (after - before) / 2;
+    return (ds4_profile_clock){ns, gpu};
+}
+
+static void ds4_profile_resolve(DS4ProfileStep *step, NSArray<DS4ProfileSamples *> *chunks,
+                                ds4_profile_clock first, id<MTLCommandBuffer> cb) {
+    const ds4_profile_clock last = ds4_profile_sample_clock(cb.device);
+    const bool calibrated = cb.status == MTLCommandBufferStatusCompleted &&
+                            last.cpu_ns > first.cpu_ns && last.gpu > first.gpu;
+    const double scale = calibrated ? (double)(last.cpu_ns - first.cpu_ns) / (last.gpu - first.gpu) : 0.0;
+    pthread_mutex_lock(&g_profile_mutex);
+    for (DS4ProfileSamples *chunk in chunks) {
+        NSUInteger n = chunk->names.count;
+        if (!n) continue;
+        NSData *data = calibrated ? [chunk->buffer resolveCounterRange:NSMakeRange(0, 2 * n)] : nil;
+        const MTLCounterResultTimestamp *ts = data.length == 2 * n * sizeof(*ts) ? data.bytes : NULL;
+        for (NSUInteger i = 0; i < n; i++) {
+            uint64_t start = ts ? ts[2 * i].timestamp : 0;
+            uint64_t end = ts ? ts[2 * i + 1].timestamp : 0;
+            const bool valid = start && end >= start && end != MTLCounterErrorValue;
+            ds4_profile_add(step->stats, chunk->names[i], 1, valid,
+                            valid ? (double)(end - start) * scale : 0.0);
+        }
+    }
+    pthread_mutex_unlock(&g_profile_mutex);
+}
+
+/* The graph still sees one command buffer. On a device without counters
+ * this object submits each pass on the same queue and keeps events ordered
+ * with respect to those passes. */
+@interface DS4ProfileBatch : NSObject
+- (instancetype)initWithBuffer:(id<MTLCommandBuffer>)cb;
+- (id<MTLComputeCommandEncoder>)computePass:(NSString *)name;
+@end
+
+/* Preserve the bindings when a helper issues multiple dispatches through
+ * one encoder. The bytes and resource arrays at the call site can be stack
+ * storage, so retain their contents until the helper finishes encoding. */
+typedef void (^ds4_profile_binding)(id<MTLComputeCommandEncoder>);
+@interface DS4ProfileEncoder : NSObject
+- (instancetype)initWithBatch:(DS4ProfileBatch *)batch;
+@end
+
+@implementation DS4ProfileEncoder {
+    DS4ProfileBatch *_batch;
+    NSMutableArray<ds4_profile_binding> *_bindings;
+    id<MTLComputePipelineState> _pipeline;
+}
+- (instancetype)initWithBatch:(DS4ProfileBatch *)batch {
+    if ((self = [super init])) {
+        _batch = batch;
+        _bindings = [NSMutableArray new];
+    }
+    return self;
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pso { _pipeline = pso; }
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)off atIndex:(NSUInteger)i {
+    [_bindings addObject:[^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:buffer offset:off atIndex:i];
+    } copy]];
+}
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)i {
+    NSData *data = [NSData dataWithBytes:bytes length:length];
+    [_bindings addObject:[^(id<MTLComputeCommandEncoder> enc) {
+        [enc setBytes:data.bytes length:length atIndex:i];
+    } copy]];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)i {
+    [_bindings addObject:[^(id<MTLComputeCommandEncoder> enc) {
+        [enc setThreadgroupMemoryLength:length atIndex:i];
+    } copy]];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    [_bindings addObject:[^(id<MTLComputeCommandEncoder> enc) {
+        [enc useResource:resource usage:usage];
+    } copy]];
+}
+- (void)useResources:(const id<MTLResource> [])resources count:(NSUInteger)n usage:(MTLResourceUsage)usage {
+    for (NSUInteger i = 0; i < n; i++) [self useResource:resources[i] usage:usage];
+}
+- (id<MTLComputeCommandEncoder>)beginPass {
+    NSString *name = ds4_gpu_pipeline_function_name(_pipeline) ?: _pipeline.label ?: @"<unknown kernel>";
+    id<MTLComputeCommandEncoder> enc = [_batch computePass:name];
+    if (enc) {
+        [enc setComputePipelineState:_pipeline];
+        for (ds4_profile_binding bind in _bindings) bind(enc);
+    }
+    return enc;
+}
+- (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+    id<MTLComputeCommandEncoder> enc = [self beginPass];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
+    [enc endEncoding];
+}
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+    id<MTLComputeCommandEncoder> enc = [self beginPass];
+    [enc dispatchThreads:grid threadsPerThreadgroup:group];
+    [enc endEncoding];
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off
+                         threadsPerThreadgroup:(MTLSize)group {
+    id<MTLComputeCommandEncoder> enc = [self beginPass];
+    [enc dispatchThreadgroupsWithIndirectBuffer:buf indirectBufferOffset:off threadsPerThreadgroup:group];
+    [enc endEncoding];
+}
+/* Each pass is serial and Metal tracks buffer hazards across passes. */
+- (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> [])resources count:(NSUInteger)count {
+    (void)resources; (void)count;
+}
+- (void)endEncoding {}
+@end
+
+@implementation DS4ProfileBatch {
+    id<MTLCommandBuffer> _cb;
+    DS4ProfileStep *_step;
+    NSMutableArray<DS4ProfileSamples *> *_chunks;
+    NSMutableSet<id<MTLResidencySet>> *_residency;
+    NSString *_name;
+    NSError *_splitError;
+    BOOL _event;
+    BOOL _encodingFailed;
+    BOOL _counterFailed;
+}
+- (instancetype)initWithBuffer:(id<MTLCommandBuffer>)cb {
+    if ((self = [super init])) {
+        _cb = cb;
+        _step = g_profile_step;
+        if (g_profile_counter_set) _chunks = [NSMutableArray new];
+    }
+    return self;
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    return [_cb respondsToSelector:sel] ? _cb : [super forwardingTargetForSelector:sel];
+}
+- (void)commit {
+    DS4ProfileStep *step = _step;
+    if (_chunks.count) {
+        NSArray<DS4ProfileSamples *> *chunks = _chunks;
+        ds4_profile_clock first = ds4_profile_sample_clock(_cb.device);
+        [_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            ds4_profile_resolve(step, chunks, first, done);
+        }];
+    } else if (_name) {
+        NSString *name = _name;
+        [_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            const double ns = (done.GPUEndTime - done.GPUStartTime) * 1e9;
+            const bool valid = done.status == MTLCommandBufferStatusCompleted &&
+                               done.GPUStartTime > 0.0 && ns >= 0.0;
+            pthread_mutex_lock(&g_profile_mutex);
+            ds4_profile_add(step->stats, name, 1, valid, valid ? ns : 0.0);
+            pthread_mutex_unlock(&g_profile_mutex);
+        }];
+    }
+    [_cb commit];
+}
+- (MTLCommandBufferStatus)status {
+    return _splitError || _encodingFailed ? MTLCommandBufferStatusError : _cb.status;
+}
+- (NSError *)error {
+    return _splitError ?: _cb.error ?: [NSError errorWithDomain:@"ds4 Metal kernel profiler" code:1
+        userInfo:@{NSLocalizedDescriptionKey: @"Unable to create a command buffer or encoder"}];
+}
+- (void)split {
+    @autoreleasepool {
+        [self commit];
+        [_cb waitUntilCompleted];
+        if (_cb.status == MTLCommandBufferStatusError && !_splitError) _splitError = self.error;
+        _cb = [g_queue commandBuffer];
+        _encodingFailed |= _cb == nil;
+        if (@available(macOS 15.0, *)) {
+            for (id<MTLResidencySet> set in _residency) [_cb useResidencySet:set];
+        }
+        _name = nil;
+        _event = NO;
+    }
+}
+- (void)useResidencySet:(id<MTLResidencySet>)set API_AVAILABLE(macos(15.0)) {
+    [_cb useResidencySet:set];
+    if (!_chunks) {
+        if (!_residency) _residency = [NSMutableSet new];
+        [_residency addObject:set];
+    }
+}
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if (_name) [self split];
+    [_cb encodeSignalEvent:event value:value];
+    _event = YES;
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if (_name) [self split];
+    [_cb encodeWaitForEvent:event value:value];
+    _event = YES;
+}
+- (DS4ProfileSamples *)samples {
+    if (_counterFailed) return nil;
+    DS4ProfileSamples *chunk = _chunks.lastObject;
+    if (!chunk || chunk->names.count == DS4_PROFILE_PASSES_PER_BUFFER) {
+        chunk = [DS4ProfileSamples new];
+        chunk->buffer = ds4_profile_new_sample_buffer();
+        if (!chunk->buffer) {
+            _counterFailed = YES;
+            return nil;
+        }
+        chunk->names = [NSMutableArray new];
+        [_chunks addObject:chunk];
+    }
+    return chunk;
+}
+- (void)missedCounter:(NSString *)name {
+    _counterFailed = YES;
+    pthread_mutex_lock(&g_profile_mutex);
+    ds4_profile_add(_step->stats, name, 1, 0, 0.0);
+    pthread_mutex_unlock(&g_profile_mutex);
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    return (id<MTLComputeCommandEncoder>)[[DS4ProfileEncoder alloc] initWithBatch:self];
+}
+- (id<MTLComputeCommandEncoder>)computePass:(NSString *)name {
+    if (_chunks) {
+        DS4ProfileSamples *s = [self samples];
+        if (s) {
+            const NSUInteger slot = 2 * s->names.count;
+            MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+            pd.dispatchType = MTLDispatchTypeSerial;
+            MTLComputePassSampleBufferAttachmentDescriptor *att = pd.sampleBufferAttachments[0];
+            att.sampleBuffer = s->buffer;
+            att.startOfEncoderSampleIndex = slot;
+            att.endOfEncoderSampleIndex = slot + 1;
+            id<MTLComputeCommandEncoder> enc = [_cb computeCommandEncoderWithDescriptor:pd];
+            if (enc) {
+                [s->names addObject:name];
+                return enc;
+            }
+        }
+        [self missedCounter:name];
+    } else {
+        if (_name || _event) [self split];
+        _name = name;
+    }
+    id<MTLComputeCommandEncoder> enc = [_cb computeCommandEncoder];
+    _encodingFailed |= enc == nil;
+    return enc;
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    NSString *name = @"blit/copy";
+    if (_chunks) {
+        DS4ProfileSamples *s = [self samples];
+        if (s) {
+            const NSUInteger slot = 2 * s->names.count;
+            MTLBlitPassDescriptor *pd = [MTLBlitPassDescriptor blitPassDescriptor];
+            MTLBlitPassSampleBufferAttachmentDescriptor *att = pd.sampleBufferAttachments[0];
+            att.sampleBuffer = s->buffer;
+            att.startOfEncoderSampleIndex = slot;
+            att.endOfEncoderSampleIndex = slot + 1;
+            id<MTLBlitCommandEncoder> enc = [_cb blitCommandEncoderWithDescriptor:pd];
+            if (enc) {
+                [s->names addObject:name];
+                return enc;
+            }
+        }
+        [self missedCounter:name];
+    } else {
+        if (_name || _event) [self split];
+        _name = name;
+    }
+    id<MTLBlitCommandEncoder> enc = [_cb blitCommandEncoder];
+    _encodingFailed |= enc == nil;
+    return enc;
+}
+@end
 
 static void ds4_gpu_parallel_ffn_reset_state(BOOL close_encoder);
 static NSMutableArray<id<MTLCommandBuffer>> *g_pending_cbs;
@@ -1433,6 +1881,7 @@ static id<MTLCommandBuffer> ds4_gpu_command_buffer(int *owned) {
 static id<MTLComputeCommandEncoder> ds4_gpu_compute_encoder(id<MTLCommandBuffer> cb) {
     if (g_batch_cb && cb == g_batch_cb) {
         g_batch_has_work = YES;
+        if (g_profile_step) return [cb computeCommandEncoder];
         if (g_timeline_enabled && g_timeline_batch) {
             /* Diagnostic: one timestamped pass per dispatch group. A
              * concurrent section keeps its single encoder. */
@@ -1519,6 +1968,10 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
 }
 
 static id<MTLCommandBuffer> ds4_gpu_new_command_buffer(void) {
+    if (g_profile_step) {
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        return cb ? (id<MTLCommandBuffer>)[[DS4ProfileBatch alloc] initWithBuffer:cb] : nil;
+    }
     static int initialized;
     static int use_unretained;
     if (!initialized) {
@@ -7085,6 +7538,7 @@ int ds4_gpu_init(void) {
             return 0;
         }
         ds4_gpu_timeline_probe(g_device);
+        ds4_profile_init();
         ds4_gpu_print_device_summary();
         ds4_gpu_detect_metal4_features();
 
@@ -12138,6 +12592,7 @@ void ds4_gpu_cleanup(void) {
             g_stream_expert_cache_batch_seq = 0;
         }
         (void)ds4_gpu_wait_pending_command_buffers("cleanup");
+        ds4_profile_cleanup();
         if (ds4_gpu_stream_expert_timing_summary_enabled() &&
             getenv("DS4_METAL_MEMORY_REPORT") == NULL) {
             ds4_gpu_print_memory_report("at cleanup");

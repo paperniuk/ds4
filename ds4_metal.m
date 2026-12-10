@@ -53091,7 +53091,9 @@ int ds4_gpu_qwen4_gdn_scan_tensor(
         return 0;
     }
     if (snap_state) {
-        if (!qwen4_bind_tensor(&bd[5], snap_state, state_bytes, "gdn snapshot")) return 0;
+        const uint32_t snap_rows = snap_tok == QWEN4_SNAP_TAPE && n_tokens > 1u ? n_tokens - 1u : 1u;
+        if (state_bytes > UINT64_MAX / snap_rows ||
+            !qwen4_bind_tensor(&bd[5], snap_state, snap_rows * state_bytes, "gdn snapshot")) return 0;
     } else {
         bd[5] = bd[3];
     }
@@ -53100,19 +53102,24 @@ int ds4_gpu_qwen4_gdn_scan_tensor(
     } else {
         bd[6] = bd[3];
     }
-    /* every verify width takes the four-row kernel (same arithmetic); the
-     * generic scan stays for prefill tails of 3..8 rows */
-    const bool decode_r4 = (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact) ||
+    /* The 35B geometry has 32 value heads (Flash-Next has 48). Use the
+     * single-token math for every short batch, with the state staying in
+     * registers between tokens and contiguous vector stores to the tape. */
+    const bool batch_35b = n_tokens >= 2u && n_tokens <= 8u &&
+        n_k_head == 16u && n_v_head == 32u && head_dim == 128u &&
+        ds4_gpu_env_bool("DS4_QWEN4_NO_35B_GDN_SCAN") <= 0;
+    const bool decode_r4 = (batch_35b || n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact) ||
                             (n_tokens <= 8u && g_qwen4_dfl_verify)) &&
         getenv("DS4_QWEN4_NO_GDN_R4") == NULL;
     if (head_dim == 128u && (n_tokens > 8u || decode_r4)) {
         /* SIMD groups own independent value rows, so changing their grouping
          * preserves the recurrent arithmetic. M3 Ultra prefers eight groups
          * for verification and four at the measured large-prefill shape. */
-        const uint32_t default_nsg = n_tokens == 2u && ds4_gpu_device_name_contains("M3 Ultra") ? 8u : 1u;
+        const uint32_t default_nsg = n_tokens == 2u && ds4_gpu_device_name_contains("M3 Ultra") ? 8u :
+            batch_35b ? 4u : 1u;
         const uint32_t prefill_default_nsg =
-            n_tokens >= 8192u && n_k_head == 16u && n_v_head == 48u &&
-            ds4_gpu_device_name_contains("M3 Ultra") ? 4u : 1u;
+            batch_35b || (n_tokens >= 8192u && n_k_head == 16u && n_v_head == 48u &&
+                          ds4_gpu_device_name_contains("M3 Ultra")) ? 4u : 1u;
         const uint32_t nsg = n_tokens <= 2u ?
             (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_GDN_NSG", default_nsg, 1u, 8u) :
             (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_GDN_PREFILL_NSG", prefill_default_nsg, 1u, 8u);

@@ -3842,6 +3842,86 @@ static void test_conv_tiles(arena_t *a) {
 }
 #endif
 
+#ifdef __APPLE__
+/* DS4_SHAPE_QWEN4_35B in ds4.c. */
+enum {
+    GDN_35B_HK = 16, GDN_35B_HV = 32, GDN_35B_D = 128, GDN_35B_T = 8,
+    GDN_35B_C = (2 * GDN_35B_HK + GDN_35B_HV) * GDN_35B_D,
+    GDN_35B_V = GDN_35B_HV * GDN_35B_D,
+    GDN_35B_S = GDN_35B_V * GDN_35B_D,
+};
+
+static void test_gdn_35b_scan(void) {
+    const uint64_t qb = GDN_35B_C * sizeof(float), ab = GDN_35B_HV * sizeof(float);
+    const uint64_t ob = GDN_35B_V * sizeof(float), state_bytes = GDN_35B_S * sizeof(float);
+    float *qkv = rand_vec(GDN_35B_T * GDN_35B_C, 0.05f);
+    float *initial = rand_vec(GDN_35B_S, 0.01f);
+    float alpha[GDN_35B_T * GDN_35B_HV], beta[GDN_35B_T * GDN_35B_HV];
+    for (uint32_t i = 0; i < GDN_35B_T * GDN_35B_HV; i++) {
+        alpha[i] = 0.94f + 0.05f * frand();
+        beta[i] = 0.25f + 0.2f * frand();
+    }
+    ds4_gpu_tensor *gq = upload(qkv, GDN_35B_T * GDN_35B_C);
+    ds4_gpu_tensor *ga = upload(alpha, GDN_35B_T * GDN_35B_HV);
+    ds4_gpu_tensor *gb = upload(beta, GDN_35B_T * GDN_35B_HV);
+    ds4_gpu_tensor *gs = upload(initial, GDN_35B_S);
+    ds4_gpu_tensor *go = upload(NULL, GDN_35B_T * GDN_35B_V);
+    ds4_gpu_tensor *ref_states = upload(NULL, GDN_35B_T * GDN_35B_S);
+    ds4_gpu_tensor *tape = upload(NULL, (GDN_35B_T - 1u) * GDN_35B_S);
+    free(qkv);
+
+    require_ok(ds4_gpu_begin_commands(), "begin 35B GDN serial scan");
+    for (uint32_t t = 0; t < GDN_35B_T; t++) {
+        ds4_gpu_tensor *q = ds4_gpu_tensor_view(gq, t * qb, qb);
+        ds4_gpu_tensor *a = ds4_gpu_tensor_view(ga, t * ab, ab);
+        ds4_gpu_tensor *b = ds4_gpu_tensor_view(gb, t * ab, ab);
+        ds4_gpu_tensor *o = ds4_gpu_tensor_view(go, t * ob, ob);
+        require_ok(ds4_gpu_qwen4_gdn_scan_tensor(o, gs, q, a, b, 1, GDN_35B_HK, GDN_35B_HV, GDN_35B_D,
+                                               NULL, 0u, NULL, 0u) &&
+                   ds4_gpu_tensor_copy(ref_states, t * state_bytes, gs, 0, state_bytes), "35B GDN serial scan");
+        ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(a); ds4_gpu_tensor_free(b); ds4_gpu_tensor_free(o);
+    }
+    require_ok(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "end 35B GDN serial scan");
+    float *ref_o = download(go, GDN_35B_T * GDN_35B_V);
+    float *ref_s = download(ref_states, GDN_35B_T * GDN_35B_S);
+
+    const char *env = "DS4_QWEN4_NO_35B_GDN_SCAN";
+    char *saved = getenv(env) ? strdup(getenv(env)) : NULL;
+    require_ok(setenv(env, "0", 1) == 0, "enable 35B GDN batch dispatch");
+    for (uint32_t T = 2; T <= GDN_35B_T; T++) {
+        for (uint32_t taped = 0; taped <= 1; taped++) {
+            const uint64_t tape_n = (T - 1u) * GDN_35B_S;
+            require_ok(ds4_gpu_tensor_write(gs, 0, initial, state_bytes), "35B GDN batch reset");
+            require_ok(ds4_gpu_tensor_fill_f32(go, 1.0f, T * GDN_35B_V) &&
+                       ds4_gpu_tensor_fill_f32(tape, 1.0f, tape_n), "35B GDN batch output reset");
+            ds4_gpu_qwen4_set_dfl_verify(taped != 0u);
+            require_ok(ds4_gpu_qwen4_gdn_scan_tensor(go, gs, gq, ga, gb, T, GDN_35B_HK, GDN_35B_HV, GDN_35B_D,
+                                                   taped ? tape : NULL, QWEN4_SNAP_TAPE, NULL, 0u), "35B GDN batch scan");
+            ds4_gpu_qwen4_set_dfl_verify(false);
+            float *out = download(go, T * GDN_35B_V), *state = download(gs, GDN_35B_S);
+            char name[96];
+            snprintf(name, sizeof(name), "35B GDN T=%u %s output", T, taped ? "taped" : "untaped");
+            check_exact_f32(name, out, ref_o, T * GDN_35B_V);
+            snprintf(name, sizeof(name), "35B GDN T=%u %s final state", T, taped ? "taped" : "untaped");
+            check_exact_f32(name, state, ref_s + (T - 1u) * GDN_35B_S, GDN_35B_S);
+            if (taped) {
+                float *snapshots = download(tape, tape_n);
+                snprintf(name, sizeof(name), "35B GDN T=%u tape states", T);
+                check_exact_f32(name, snapshots, ref_s, tape_n);
+                free(snapshots);
+            }
+            free(out); free(state);
+        }
+        printf("  35B GDN T=%u: byte-exact outputs, final state and tape\n", T);
+    }
+    require_ok((saved ? setenv(env, saved, 1) : unsetenv(env)) == 0, "restore 35B GDN dispatch environment");
+    free(saved);
+    free(initial); free(ref_o); free(ref_s);
+    ds4_gpu_tensor_free(gq); ds4_gpu_tensor_free(ga); ds4_gpu_tensor_free(gb);
+    ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(ref_states); ds4_gpu_tensor_free(tape);
+}
+#endif
+
 /* A split immediately below a prefill boundary uses the smaller
  * scan geometry. Compare every output and state value across that boundary,
  * including the first-token snapshot used by speculative verification. */
@@ -4364,6 +4444,59 @@ static int bench_p_moe_mm_q4k(void *ud) { static ds4_gpu_tensor *st[6]; static u
 static int bench_p_moe_mm_q4k_lo(void *ud) { static ds4_gpu_tensor *st[6]; static uint64_t offs[3]; return bench_p_moe_mm_q4k_case(ud, 256, 777u, st, offs); }
 static int bench_gdn_scan(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_gdn_scan_tensor(c->t[15], c->t[1], c->t[11], c->t[13], c->t[14], 1, 16, 48, 128, NULL, 0u, NULL, 0u); }
 static int bench_gdn_scan2(void *ud) { bench_ctx *c = ud; return ds4_gpu_qwen4_gdn_scan_tensor(c->t[15], c->t[1], c->t[11], c->t[13], c->t[14], 2, 16, 48, 128, NULL, 0u, NULL, 0u); }
+
+#ifdef __APPLE__
+static void bench_cold_gdn_35b(void) {
+    extern int ds4_gpu_hy4_end_timed_commands(double *gpu_ms);
+    /* Cycle through 160 MiB of state and, when taped, 168 MiB of snapshots. */
+    enum { STATES = 80, TAPES = 12, CALLS = STATES * 3 };
+    const uint64_t tape_n = (GDN_35B_T - 1u) * GDN_35B_S;
+    ds4_gpu_tensor *states[STATES], *tapes[TAPES];
+    for (uint32_t i = 0; i < STATES; i++) states[i] = upload(NULL, GDN_35B_S);
+    for (uint32_t i = 0; i < TAPES; i++) tapes[i] = upload(NULL, tape_n);
+    float *qkv = rand_vec(GDN_35B_T * GDN_35B_C, 0.05f);
+    ds4_gpu_tensor *q = upload(qkv, GDN_35B_T * GDN_35B_C);
+    ds4_gpu_tensor *a = upload(NULL, GDN_35B_T * GDN_35B_HV);
+    ds4_gpu_tensor *b = upload(NULL, GDN_35B_T * GDN_35B_HV);
+    ds4_gpu_tensor *o = upload(NULL, GDN_35B_T * GDN_35B_V);
+    free(qkv);
+    require_ok(ds4_gpu_tensor_fill_f32(a, 0.95f, GDN_35B_T * GDN_35B_HV) &&
+               ds4_gpu_tensor_fill_f32(b, 0.25f, GDN_35B_T * GDN_35B_HV), "35B GDN cold gates");
+
+    for (uint32_t taped = 0; taped <= 1; taped++) {
+        ds4_gpu_qwen4_set_dfl_verify(taped != 0u);
+        const uint64_t bytes = (2u * GDN_35B_S + taped * tape_n) * sizeof(float);
+        for (int legacy = 1; legacy >= 0; legacy--) {
+            require_ok(setenv("DS4_QWEN4_NO_35B_GDN_SCAN", legacy ? "1" : "0", 1) == 0, "35B GDN cold dispatch");
+            const double warm_until = bench_now() + 0.3;
+            double best = 1e30, best_gpu = 1e30;
+            for (uint32_t reps = 0; reps < 3;) {
+                const double start = bench_now();
+                double gpu_ms = 0.0;
+                require_ok(ds4_gpu_begin_commands(), "begin 35B GDN cold batch");
+                for (uint32_t r = 0; r < CALLS; r++) {
+                    require_ok(ds4_gpu_qwen4_gdn_scan_tensor(o, states[r % STATES], q, a, b, GDN_35B_T,
+                                                           GDN_35B_HK, GDN_35B_HV, GDN_35B_D,
+                                                           taped ? tapes[r % TAPES] : NULL, QWEN4_SNAP_TAPE,
+                                                           NULL, 0u), "35B GDN cold scan");
+                }
+                require_ok(ds4_gpu_hy4_end_timed_commands(&gpu_ms) && ds4_gpu_synchronize(), "end 35B GDN cold batch");
+                if (start < warm_until) continue;
+                best = fmin(best, 1e6 * (bench_now() - start) / CALLS);
+                best_gpu = fmin(best_gpu, 1e3 * gpu_ms / CALLS);
+                reps++;
+            }
+            printf("  cold 35B gdn T=8 %-7s %-7s %7.1f us [gpu %6.1f us, %5.1f state GB/s, %.0f MiB state traffic]\n",
+                   taped ? "taped" : "untaped", legacy ? "old" : "new", best, best_gpu,
+                   bytes / best_gpu / 1e3, bytes / 1048576.0);
+        }
+    }
+    ds4_gpu_qwen4_set_dfl_verify(false);
+    for (uint32_t i = 0; i < STATES; i++) ds4_gpu_tensor_free(states[i]);
+    for (uint32_t i = 0; i < TAPES; i++) ds4_gpu_tensor_free(tapes[i]);
+    ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(a); ds4_gpu_tensor_free(b); ds4_gpu_tensor_free(o);
+}
+#endif
 
 /* QWEN4_COLD_BENCH=1: decode matvecs cycling through ~160 MB of weight
  * copies, more than the system level cache holds, so every dispatch streams
@@ -5360,6 +5493,18 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
 #endif
 
 int main(void) {
+#ifdef __APPLE__
+    const char *gdn_only = getenv("DS4_TEST_QWEN4_35B_GDN_ONLY");
+    const char *cold_only = getenv("QWEN4_BENCH_ONLY");
+    const bool bench_gdn = getenv("QWEN4_COLD_BENCH") && cold_only && strcmp(cold_only, "gdn") == 0;
+    if (bench_gdn || (gdn_only && strcmp(gdn_only, "1") == 0)) {
+        require_ok(ds4_gpu_init(), "GPU initialization");
+        if (bench_gdn) bench_cold_gdn_35b();
+        else test_gdn_35b_scan();
+        ds4_gpu_cleanup();
+        return 0;
+    }
+#endif
     /* A focused path avoids the full suite's large arena and dispatch bench.
      * ONLY accepts 1 (all), iq2, q2 or hc; BENCH=1 adds paired resident timings. */
     const char *reuse_only = getenv("DS4_TEST_QWEN4_M1_REUSE_ONLY");
@@ -5556,6 +5701,9 @@ int main(void) {
     for (uint32_t T = 4; T <= 8; T++) test_hc(&arena, 2048, 256, T, 8u);
 #endif
     printf("gated delta net\n");
+#ifdef __APPLE__
+    test_gdn_35b_scan();
+#endif
     test_gdn(&arena, 16, 48, 128, 5);
     test_gdn(&arena, 16, 48, 128, 40);
     test_gdn(&arena, 16, 48, 128, 200);

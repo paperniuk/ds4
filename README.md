@@ -5,7 +5,7 @@ mostly for M1/M2, that runs **Qwen3.8-Flash-Next** on Apple Silicon Macs with
 64 GB of memory or more:
 the **full 262K context**, MTP speculative decoding and vision, as a local
 OpenAI/Anthropic compatible server for OpenCode, Claude Code, Pi or any
-other agent. The same launcher also runs **Tencent Hy4 Flash**, **DeepSeek V4
+other agent. The same launcher also runs **Qwen4-35B-A3B**, **Tencent Hy4 Flash**, **DeepSeek V4
 Flash** and the other ds4 models, see [Other models](#other-models).
 
 Project page with the download, benchmarks and FAQ:
@@ -29,6 +29,9 @@ What it adds to stock ds4:
   the memory, so `dstar serve deepseek` streams it from the SSD: 10.35
   tokens per second on an M1 Max, against 9.4 in stock ds4. See
   [the numbers](#deepseek-v4-flash-on-a-64-gb-mac).
+- **Qwen4-35B-A3B at 262K in about 28.5 GiB.** `dstar serve qwen4` processes
+  a 9.5K-token prompt at 840 tokens per second and decodes at 56 to 67 on an
+  M1 Max. See [the numbers](#qwen4-35b-a3b).
 - **Tencent Hy4 Flash on a 64 GB Mac.** A 220B mixture of experts with 11B
   active per token: `dstar serve hy4` processes a prompt at 128 to 140
   tokens per second and decodes at 24 on an M1 Max. See
@@ -116,6 +119,36 @@ tokens per second), because every drafted token pulls more experts from the
 disk, so the launcher leaves it off. And a busy performance core slows the
 GPU by up to 45%: run it on a quiet machine. With 32 GB it is not usable,
 3.6 tokens per second in a simulation.
+
+## Qwen4-35B-A3B
+
+From unsloth's UD-Q4_K_M GGUF, with vision:
+
+```sh
+dstar pull qwen4            # 37 GB: the model, the n-gram table, the vision encoder
+dstar serve qwen4           # or: dstar chat qwen4
+```
+
+At the default 262K context it plans 28.5 GiB of GPU memory. The 12 GB n-gram
+table stays on the SSD. If the files are already in your Hugging Face cache,
+`dstar pull qwen4` uses them. `dstar pull qwen4 --dflash` adds the DFlash2
+drafter for `dstar serve qwen4 --dflash`.
+
+M1 Max, 32-core GPU, 64 GB, through the server, nothing cached:
+
+| | |
+|---|---|
+| Prompt, 144 tokens | first token after 0.33 to 0.36 s |
+| Prompt, 2.9K tokens | 841 to 872 tokens/s |
+| Prompt, 9.5K tokens | 840 to 847 tokens/s |
+| Decode, `--no-mtp` | 51 tokens/s |
+| Decode, MTP (default) | 67 on code, 56 on prose |
+| Decode, `--dflash` | 86 to 90 on code, 53 on prose |
+
+Decode is greedy, 400 tokens. One of the four DFlash2 runs on code, the first,
+ran at 62. The Neural Engine runs part of the prompt and is on by default
+here; `--no-ane` turns it off, and it turns itself off when it makes the
+prompt slower.
 
 ## Hy4 Flash on a 64 GB Mac
 
@@ -219,11 +252,13 @@ it prints the `sudo sysctl` line that unlocks the larger one. MTP and vision are
 ### Other models
 
 ds4 is not a Flash-Next engine, and neither is the launcher. It runs
-Hy4 Flash, DeepSeek V4 and V4.1 Flash, GLM 5.2 and 5.3 and the upstream Qwen3.8 files
+Qwen4-35B-A3B, Hy4 Flash, DeepSeek V4 and V4.1 Flash, GLM 5.2 and 5.3 and the upstream Qwen3.8 files
 too:
 
 ```sh
 dstar models                  # names and sizes
+dstar pull qwen4              # Qwen4-35B-A3B, see above
+dstar serve qwen4
 dstar pull hy4                # Tencent Hy4 Flash Maya-XS, see above
 dstar serve hy4
 dstar pull ds4f-q2            # DeepSeek V4 Flash Q2, 81 GiB

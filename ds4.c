@@ -7960,6 +7960,14 @@ static void config_validate_model(const ds4_model *m) {
             hy4_validate_config(m);
             return;
         }
+        /* Files named otherwise but with DeepSeek V4 metadata still load. */
+        uint32_t n_layer = 0;
+        if (!ds4_streq(arch, "deepseek4") && !model_get_u32(m, "deepseek4.block_count", &n_layer)) {
+            fprintf(stderr, "ds4: unsupported model architecture: %.*s\n"
+                            "ds4: this ds4 build may be older than the model; update it, and in a source "
+                            "checkout run make\n", (int)arch.len, arch.ptr);
+            exit(1);
+        }
     }
     config_validate_deepseek4_model(m);
 }

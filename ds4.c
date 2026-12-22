@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "ds4.h"
+#include "ds4_ane_guard.h"
 #include "ds4_hy4_chat.h"
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
 #include <stdatomic.h>
@@ -63861,94 +63862,10 @@ static uint32_t qwen4_graph_pair_tail(ds4_qwen4_gpu_graph *g, const ds4_model *m
  * them; logits_out receives the last row.  Like a single chunk the pair
  * starts from a copy of the recurrent state and the GPU reruns both chunks
  * alone if an ANE evaluation fails. */
-/* The ANE should make a prefill faster, but on some Macs it ran far slower
- * than the GPU alone (paperniuk/ds4#3: 35 tok/s instead of about 400), with
- * no evaluation failing.  So the ANE is checked against the GPU: once two
- * pairs of a long prefill ran with it, the next pair runs on the GPU alone
- * and the ANE is turned off for the process if the GPU was faster.  A pair
- * is timed from its start to the start of the pair that follows it, so the
- * time includes the GPU finishing it.  After the check, an ANE pair at less
- * than half the checked rate repeats it.  DS4_ANE_GUARD=0 turns it off. */
-typedef struct {
-    double start;        /* when the timed pair started */
-    uint32_t pos, rows;  /* where it started and its rows */
-    int kind;            /* 0 none, 1 an ANE pair, 2 the GPU probe */
-    uint32_t ane_pairs;  /* ANE pairs timed since the last reset */
-    double ane_tps;      /* their mean rate */
-    double kept_tps;     /* ANE rate when the last check kept it, 0 unchecked */
-} ds4_ane_guard;
-
-static inline bool ds4_ane_guard_enabled(void) {
-    const char *e = getenv("DS4_ANE_GUARD");
-    return !e || strcmp(e, "0") != 0;
-}
-
-/* Records the pair timed before the one starting at pos, if it follows it;
- * true when the ANE should be turned off. */
-static inline bool ds4_ane_guard_record(ds4_ane_guard *a, uint32_t pos, double now) {
-    const int kind = a->kind;
-    a->kind = 0;
-    if (!kind || pos != a->pos + a->rows || now <= a->start) {
-        a->ane_pairs = 0;
-        return false;
-    }
-    const double tps = a->rows / (now - a->start);
-    if (kind == 1) {
-        const uint32_t n = ++a->ane_pairs;
-        a->ane_tps += (tps - a->ane_tps) / n;
-        if (a->kept_tps > 0 && tps < 0.5 * a->kept_tps) {
-            a->kept_tps = 0;
-            a->ane_pairs = 1;
-            a->ane_tps = tps;
-        }
-        return false;
-    }
-    const double ane = a->ane_tps;
-    a->ane_pairs = 0;
-    a->ane_tps = 0;
-    if (tps > 1.1 * ane) {
-        fprintf(stderr, "ds4: the Neural Engine made the prefill slower (%.0f tok/s with it, %.0f without); "
-                        "the GPU runs it alone from now on\n", ane, tps);
-        return true;
-    }
-    if (a->kept_tps == 0)
-        fprintf(stderr, "ds4: Neural Engine prefill check: %.0f tok/s with it, %.0f without\n", ane, tps);
-    a->kept_tps = ane;
-    return false;
-}
-
-/* True if the pair about to start should run on the GPU alone. The first
- * pair after a reset carries setup costs, so timing starts at the second. */
-static inline bool ds4_ane_guard_probe(const ds4_ane_guard *a) {
-    return a->kept_tps == 0 && a->ane_pairs >= 2;
-}
-
-static inline void ds4_ane_guard_start(ds4_ane_guard *a, uint32_t pos, double now, uint32_t rows, int kind) {
-    a->start = now;
-    a->pos = pos;
-    a->rows = rows;
-    a->kind = kind;
-}
-
-static ds4_ane_guard g_qwen4_ane_guard;
-
-static bool qwen4_graph_forward_pair(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                     const int *tokens, uint32_t TA, uint32_t TB, float *logits_out,
-                                     const float *ple_rows) {
+static bool qwen4_graph_forward_pair_ane(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                         const int *tokens, uint32_t TA, uint32_t TB, float *logits_out,
+                                         const float *ple_rows) {
     const float *ple_b = ple_rows ? ple_rows + (uint64_t)TA * DS4_N_EMBD : NULL;
-    if (ds4_ane_guard_enabled()) {
-        const double now = now_sec();
-        if (ds4_ane_guard_record(&g_qwen4_ane_guard, g->pos, now)) qwen4_ane_off();
-        if (qwen4_graph_pairs(g, m, w, TA) && ds4_ane_guard_probe(&g_qwen4_ane_guard)) {
-            ds4_ane_guard_start(&g_qwen4_ane_guard, g->pos, now, TA + TB, 2);
-            qwen4_ane_pause(true);
-            const bool ok = qwen4_graph_forward_tokens_ple(g, m, w, tokens, TA, NULL, false, ple_rows) &&
-                            qwen4_graph_forward_tokens_ple(g, m, w, tokens + TA, TB, logits_out, false, ple_b);
-            qwen4_ane_pause(false);
-            return ok;
-        }
-        if (qwen4_graph_pairs(g, m, w, TA)) ds4_ane_guard_start(&g_qwen4_ane_guard, g->pos, now, TA + TB, 1);
-    }
     if (!qwen4_graph_pairs(g, m, w, TA) || !qwen4_pipe_alloc(g) ||
         !qwen4_graph_ensure_state_set(g, g->ane_lin_state, g->ane_lin_hist, &g->ane_ple_hist) ||
         !qwen4_graph_state_copy_ane(g, true)) {
@@ -63961,6 +63878,23 @@ static bool qwen4_graph_forward_pair(ds4_qwen4_gpu_graph *g, const ds4_model *m,
     return qwen4_graph_state_copy_ane(g, false) &&
            qwen4_graph_forward_tokens_once(g, m, w, tokens, TA, NULL, false, ple_rows) &&
            qwen4_graph_forward_tokens_once(g, m, w, tokens + TA, TB, logits_out, false, ple_b);
+}
+
+static ds4_ane_guard g_qwen4_ane_guard;
+
+/* The pair under the ANE speed check.  Every way of running it waits for the
+ * GPU before it returns, so the time covers all of it. */
+static bool qwen4_graph_forward_pair(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                     const int *tokens, uint32_t TA, uint32_t TB, float *logits_out,
+                                     const float *ple_rows) {
+    if (!ds4_ane_guard_enabled() || !qwen4_graph_pairs(g, m, w, TA))
+        return qwen4_graph_forward_pair_ane(g, m, w, tokens, TA, TB, logits_out, ple_rows);
+    const bool gpu_alone = ds4_ane_guard_begin(&g_qwen4_ane_guard, TA + TB, 2u * g->cap_tokens, now_sec());
+    if (gpu_alone) qwen4_ane_pause(true);
+    const bool ok = qwen4_graph_forward_pair_ane(g, m, w, tokens, TA, TB, logits_out, ple_rows);
+    if (gpu_alone) qwen4_ane_pause(false);
+    if (ok && ds4_ane_guard_end(&g_qwen4_ane_guard, now_sec())) qwen4_ane_off();
+    return ok;
 }
 
 static inline int qwen4_profile_begin(void) {
@@ -82001,7 +81935,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             const uint32_t second = s->engine->hy4->ane ?
                 hy4_ane_pair_rows(remaining, s->prefill_cap, &rows) : 0;
             float *logits = rows + second == remaining ? s->logits : NULL;
-            const bool ok = second ? hy4_forward_pair(s->hy4_graph, s->engine, prompt->v, pos, rows, second, logits) :
+            const bool ok = second ? hy4_forward_pair(s->hy4_graph, s->engine, prompt->v, pos, rows, second,
+                                                         2u * s->prefill_cap, logits) :
                                      hy4_forward(s->hy4_graph, s->engine, prompt->v, pos, rows, logits);
             if (!ok) {
                 snprintf(err, errlen, "Hy4 Flash prefill failed at token %u", pos);
